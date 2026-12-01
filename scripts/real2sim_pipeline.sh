@@ -7,6 +7,10 @@
 #   SIM_DATASET=go2w_l2_sim REAL_FROM=logs/real2sim/<run> bash scripts/real2sim_pipeline.sh
 #       # sim scans from the L2-emulating sim (tools/sim_l2_to_r2flow.py), reusing an
 #       # earlier run's real prior (the real data is unchanged)
+#   PAIR_SOURCE=render SIM_FROM=logs/real2sim/<run> bash scripts/real2sim_pipeline.sh
+#       # pairs from two renders of the same trajectories (tools/make_render_pairs.py:
+#       # L2-sim input, rotary-sim target in the L2 frame) instead of the real prior;
+#       # no real prior is trained, the sim prior is reused from SIM_FROM
 #   AFTER=<job id> ...   # hold the whole chain until that job (e.g. a dataset build) succeeds
 #   RUN=<existing run> bash scripts/real2sim_pipeline.sh   # resume: stages whose
 #       outputs exist are skipped (prep/priors by checkpoint; pseudo-real skips
@@ -46,6 +50,13 @@ else
     PR_ARGS="--seeds 4 --steps 32 --resample 1 --figures 24"; NUM_SHARDS=4
     EVAL_ARGS="--max-pairs 512 --steps 1 2 4 8 32 --figures 16"; REPLAY_LIMIT=0
 fi
+# Pairs: "prior" (DRUM pseudo-real via the real prior) or "render" (L2 render -> rotary render).
+PAIR_SOURCE=${PAIR_SOURCE:-prior}
+# Azimuth roll/flip augmentation for the conditional models. Render pairs live in the
+# tilted L2 frame, where azimuth is not a symmetry (the floor and the rotary's blind
+# region sit at fixed azimuths), so it defaults off there.
+COND_AUGMENT=${COND_AUGMENT:-$([ "$PAIR_SOURCE" = render ] && echo False || echo True)}
+NOISE_NODE=${NOISE_NODE:-bowser}; BRIDGE_NODE=${BRIDGE_NODE:-zengief}
 # Sim side: go2w_common_sim (rotary preset, re-projected) or go2w_l2_sim (L2 emulation).
 SIM_DATASET=${SIM_DATASET:-go2w_common_sim}
 OUT=logs/real2sim/${RUN}
@@ -53,10 +64,17 @@ PAIRS=r2flow/data/go2w_pseudoreal/${RUN}
 mkdir -p "${OUT}/slurm"
 echo "run ${RUN}: sim ${SIM_DATASET}, logs in ${OUT}, pairs in ${PAIRS}"
 echo "${SIM_DATASET}" > "${OUT}/sim_dataset"
+echo "${PAIR_SOURCE}" > "${OUT}/pair_source"
 # Reuse another run's real prior (same real data) instead of retraining it.
 if [ -n "${REAL_FROM:-}" ] && [ ! -e "${OUT}/real_prior" ]; then
     ln -s "$(cd "${REAL_FROM}/real_prior" && pwd)" "${OUT}/real_prior"
 fi
+# Reuse another run's sim prior (the conditional models' init).
+if [ -n "${SIM_FROM:-}" ] && [ ! -e "${OUT}/sim_prior" ]; then
+    ln -s "$(cd "${SIM_FROM}/sim_prior" && pwd)" "${OUT}/sim_prior"
+fi
+NEED_REAL=1; [ "$PAIR_SOURCE" = render ] && NEED_REAL=0
+have_real() { [ "$NEED_REAL" = 0 ] || have_ckpt "${OUT}/real_prior"; }
 
 PRE='eval "$("${CONDA_EXE:-conda}" shell.bash hook)"; conda activate r2sflow; set -euo pipefail; nvidia-smi --query-gpu=name --format=csv,noheader || true;'
 # Newest checkpoint under a train.py output dir.
@@ -84,7 +102,7 @@ ONE_GPU="accelerate launch --num_processes 1"
 TWO_GPU="accelerate launch --multi_gpu --num_processes 2 --num_machines 1"
 
 PREP= REAL= SIM=
-if ! have_ckpt "${OUT}/real_prior" || ! have_ckpt "${OUT}/sim_prior"; then
+if ! have_real || ! have_ckpt "${OUT}/sim_prior"; then
 PREP=$(submit prep $(dep ${AFTER:-}) --cpus-per-task=16 --mem=48G --time=2:00:00 -- \
   "python -c \"import datasets as ds
 for n in ['go2_common_real', '${SIM_DATASET}']:
@@ -94,7 +112,7 @@ for n in ['go2_common_real', '${SIM_DATASET}']:
         print(n, s, len(d), 'mean fill', float(m.mean()))\"")
 fi
 
-have_ckpt "${OUT}/real_prior" || REAL=$(submit real_prior $(dep $PREP) --nodelist=bowser --gres=gpu:nvidia:2 \
+have_real || REAL=$(submit real_prior $(dep $PREP) --nodelist=bowser --gres=gpu:nvidia:2 \
   --cpus-per-task=16 --mem=48G --time=12:00:00 -- \
   "${TWO_GPU} train.py --dataset go2_common_real ${TRAIN_COMMON} --num_workers 8 \
    --num_images_training ${PRIOR_IMAGES} --output_dir ${OUT}/real_prior")
@@ -104,6 +122,15 @@ have_ckpt "${OUT}/sim_prior" || SIM=$(submit sim_prior $(dep $PREP) --nodelist=z
   "${ONE_GPU} train.py --dataset ${SIM_DATASET} ${TRAIN_COMMON} --num_workers 8 \
    --num_images_training ${PRIOR_IMAGES} --output_dir ${OUT}/sim_prior")
 
+if [ "$PAIR_SOURCE" = render ]; then
+# CPU only: reads both sim datasets, the replay poses and the bags' /tf.
+LIM=""; [ "$SMOKE" = 1 ] && LIM="--limit 8 --episodes hospital_ep000_20260924_152053 hospital_ep009_20260924_161323"
+PR=""
+MERGE=$(submit render_pairs $(dep ${AFTER:-}) --cpus-per-task=16 --mem=32G --time=2:00:00 -- \
+  "python tools/make_render_pairs.py --out ${PAIRS}/ghost ${LIM}")
+EVAL_SIM=pairs
+else
+EVAL_SIM=${SIM_DATASET}
 # Needs the sim caches (PREP) even when the real prior is reused.
 PR=$(submit pseudoreal $(dep $REAL $PREP) --array=0-$((NUM_SHARDS - 1)) \
   --gres=gpu:nvidia:1 --cpus-per-task=8 --mem=32G --time=8:00:00 -- \
@@ -112,18 +139,19 @@ PR=$(submit pseudoreal $(dep $REAL $PREP) --array=0-$((NUM_SHARDS - 1)) \
 
 MERGE=$(submit merge $(dep $PR) --cpus-per-task=2 --mem=8G --time=0:30:00 -- \
   "python tools/make_pseudoreal.py --out ${PAIRS} --merge --sim-dataset ${SIM_DATASET}")
+fi
 
 # Main model: ghost composition, noise source (bowser). Few-step variant: bridge source (zengief).
 COND_COMMON="--dataset go2w_pseudoreal --data_dir ${PAIRS}/ghost --cond_channels 1 \
  --resolution 64 1024 --projection spherical-64x1024 --min_depth 0.5 --max_depth 30.0 \
- --train_reflectance False --lr 2e-5 --augment True --num_images_training ${COND_IMAGES} \
+ --train_reflectance False --lr 2e-5 --augment ${COND_AUGMENT} --num_images_training ${COND_IMAGES} \
  --num_images_lr_warmup ${WARMUP} --num_steps_checkpoint ${CKPT_EVERY} --num_steps_logging ${LOG_EVERY}"
 
-CN=$(submit cond_noise $(dep $MERGE $SIM) --nodelist=bowser --gres=gpu:nvidia:2 \
+CN=$(submit cond_noise $(dep $MERGE $SIM) --nodelist=${NOISE_NODE} --gres=gpu:nvidia:2 \
   --cpus-per-task=16 --mem=48G --time=12:00:00 -- \
   "${TWO_GPU} train.py ${COND_COMMON} --init_weights \$(latest ${OUT}/sim_prior) --source noise \
    --num_workers 8 --output_dir ${OUT}/cond_noise")
-CB=$(submit cond_bridge $(dep $MERGE $SIM) --nodelist=zengief --gres=gpu:nvidia:1 \
+CB=$(submit cond_bridge $(dep $MERGE $SIM) --nodelist=${BRIDGE_NODE} --gres=gpu:nvidia:1 \
   --cpus-per-task=12 --mem=48G --time=12:00:00 -- \
   "${ONE_GPU} train.py ${COND_COMMON} --init_weights \$(latest ${OUT}/sim_prior) --source bridge \
    --bridge_sigma 0.1 --num_workers 8 --output_dir ${OUT}/cond_bridge")
@@ -132,7 +160,7 @@ for V in noise bridge; do
     DEP=$([ $V = noise ] && echo $CN || echo $CB)
     submit eval_${V} $(dep $DEP) --gres=gpu:nvidia:1 --cpus-per-task=8 --mem=32G --time=4:00:00 -- \
       "python tools/eval_real2sim.py --ckpt \$(latest ${OUT}/cond_${V}) --pairs ${PAIRS}/ghost \
-       --sim ${SIM_DATASET} --bf16 ${EVAL_ARGS} --out ${OUT}/eval_${V}" >/dev/null
+       --sim ${EVAL_SIM} --bf16 ${EVAL_ARGS} --out ${OUT}/eval_${V}" >/dev/null
     # Held-out tail of the bag: the last 20% of sweeps start at message ~2712 (stride 2).
     submit replay_${V} $(dep $DEP) --gres=gpu:nvidia:1 --cpus-per-task=8 --mem=32G --time=2:00:00 -- \
       "python tools/real2sim_node.py bag --ckpt \$(latest ${OUT}/cond_${V}) --steps 4 --bf16 \
@@ -140,5 +168,5 @@ for V in noise bridge; do
        --out-bag ${OUT}/replay_${V}" >/dev/null
 done
 
-echo "submitted: prep=${PREP:-skip} real=${REAL:-skip} sim=${SIM:-skip} pseudoreal=${PR} merge=${MERGE} cond_noise=${CN} cond_bridge=${CB}"
+echo "submitted: prep=${PREP:-skip} real=${REAL:-skip} sim=${SIM:-skip} pseudoreal=${PR:-skip} merge=${MERGE} cond_noise=${CN} cond_bridge=${CB}"
 squeue -u "$USER" -o "%.10i %.22j %.8T %.10M %.20R %E" | grep -E "JOBID|r2s-" || true

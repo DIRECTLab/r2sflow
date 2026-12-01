@@ -156,7 +156,8 @@ def main(argv=None):
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--pairs", type=Path, required=True, help="pair dir (test split is used)")
     p.add_argument("--real", default="go2_common_real")
-    p.add_argument("--sim", default="go2w_common_sim")
+    p.add_argument("--sim", default="go2w_common_sim",
+                   help="unpaired reference: an HF sim dataset, or 'pairs' for the test pairs' targets")
     p.add_argument("--steps", type=int, nargs="+", default=[1, 4, 32])
     p.add_argument("--max-pairs", type=int, default=256)
     p.add_argument("--max-real", type=int, default=339)
@@ -186,7 +187,11 @@ def main(argv=None):
         items = [pairs[int(i)] for i in idx[start : start + args.batch_size]]
         ref = torch.stack([it["depth"] for it in items]).to(device)
         cond = torch.stack([it["cond_depth"] for it in items]).to(device)
-        rows["identity"] += paired_metrics(cond, ref, lidar_utils, gen_cpu)
+        # Render pairs: score only pixels the target sensor saw.
+        valid = (torch.stack([it["valid"] for it in items]).to(device) if "valid" in items[0]
+                 else torch.ones_like(ref, dtype=torch.bool))
+        ref = ref * valid
+        rows["identity"] += paired_metrics(cond * valid, ref, lidar_utils, gen_cpu)
         preds = {}
         for s in args.steps:
             g = torch.Generator(device=device).manual_seed(start)
@@ -195,7 +200,7 @@ def main(argv=None):
             preds[s] = translate(model, lidar_utils, cfg, cond, s, g, args.bf16)
             torch.cuda.synchronize() if device.type == "cuda" else None
             timing[f"steps={s}"].append((time.perf_counter() - t) / len(items))
-            rows[f"steps={s}"] += paired_metrics(preds[s], ref, lidar_utils, gen_cpu)
+            rows[f"steps={s}"] += paired_metrics(preds[s] * valid, ref, lidar_utils, gen_cpu)
         for k in range(len(items)):
             if nfig >= args.figures:
                 break
@@ -209,9 +214,13 @@ def main(argv=None):
 
     # ---------------- unpaired: real held-out tail vs sim test distribution
     real = load_hf(args.real, "test", args.num_workers)
-    sim = load_hf(args.sim, "test", args.num_workers)
-    sim_idx = np.linspace(0, len(sim) - 1, min(512, len(sim))).astype(int).tolist()
-    sim_depth = torch.cat([sim[sim_idx[i:i + 64]]["depth"] for i in range(0, len(sim_idx), 64)])
+    if args.sim == "pairs":  # the test pairs' targets (render pairs have no HF dataset)
+        sim_idx = np.linspace(0, len(pairs) - 1, min(512, len(pairs))).astype(int).tolist()
+        sim_depth = torch.stack([pairs[i]["depth"] for i in sim_idx])
+    else:
+        sim = load_hf(args.sim, "test", args.num_workers)
+        sim_idx = np.linspace(0, len(sim) - 1, min(512, len(sim))).astype(int).tolist()
+        sim_depth = torch.cat([sim[sim_idx[i:i + 64]]["depth"] for i in range(0, len(sim_idx), 64)])
     ref_stats = distribution_stats(sim_depth, lidar_utils.max_depth)
     real_idx = list(range(min(args.max_real, len(real))))
     outs = {"real (raw)": []} | {f"steps={s}": [] for s in args.steps}

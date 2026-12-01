@@ -99,6 +99,7 @@ class PairedScans(torch.utils.data.Dataset):
 
     `pair_dir/frames.json` lists one entry per pair; each `.npz` holds metric
     depth images `depth_sim` (target) and `depth_pr` (condition), (1, H, W).
+    Pairs from tools/make_render_pairs.py also carry `valid_sim`, returned as `valid`.
     Several pairs share a sim frame when more than one seed was generated.
     """
 
@@ -119,11 +120,14 @@ class PairedScans(torch.utils.data.Dataset):
 
         item = self.items[idx]
         data = np.load(self.pair_dir / item["file_name"])
-        return {
+        out = {
             "sample_id": item["sim_sample_id"],
             "depth": torch.from_numpy(data["depth_sim"].astype("float32")),
             "cond_depth": torch.from_numpy(data["depth_pr"].astype("float32")),
         }
+        if "valid_sim" in data:  # tools/make_render_pairs.py: pixels the target sensor saw
+            out["valid"] = torch.from_numpy(data["valid_sim"].astype(bool))
+        return out
 
     def __repr__(self):
         return f"PairedScans({self.pair_dir}, {len(self)} pairs)"
