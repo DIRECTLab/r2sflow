@@ -536,7 +536,7 @@ The KL divergence measures how much the learned reverse distribution differs fro
 
 In the original DDPM formulation, these KL terms arise from a variational lower bound on the data likelihood. For simplicity, we will focus on how they lead to the practical training objective.
 
-For Gaussian distributions with fixed covariance, minimizing the KL divergence with respect to the predicted mean is equivalent, up to a timestep-dependent weighting, to minimizing the squared error between their means:
+To simplify the loss and based on empirical results, ([Ho, 2020](https://arxiv.org/abs/2006.11239)) fixes the covariance and only learns the mean. They found that this stabalized training and resulted in better sample quality.For Gaussian distributions with fixed covariance, minimizing the KL divergence with respect to the predicted mean is equivalent, up to a timestep-dependent weighting, to minimizing the squared error between their means:
 
 $$
 \mathcal L_t
