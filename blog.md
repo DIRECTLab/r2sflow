@@ -196,7 +196,7 @@ $$\begin{aligned}
     &= (1-\alpha_1\alpha_2)I.
 \end{aligned}$$
 
-We can therefore express $x_2$ using a single Gaussian noise term:
+We can therefore express $x_2$ using a single Gaussian noise term. Here $\overset{d}{=}$ means equal in distribution: the two sides aren't the same random variable (the left uses two noise samples $\epsilon_1,\epsilon_2$, the right a single new $\epsilon$), but they have the same distribution, which is all we need for sampling.
 
 $$x_2 \overset{d}{=}
     \sqrt{\alpha_1\alpha_2}x_0
