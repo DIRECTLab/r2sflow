@@ -21,6 +21,7 @@ from tqdm.auto import tqdm
 
 import r2flow.models
 import r2flow.utils
+import r2flow.utils.artifacts
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -41,6 +42,10 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
 
     is_finetuning = cfg.finetuning.init_ckpt is not None
     is_conditional = cfg.model.cond_channels > 0
+    artifact_cfg = r2flow.utils.artifacts.get_config(cfg.training.cond_artifacts)
+    if artifact_cfg is not None:
+        assert is_conditional, "cond_artifacts needs a conditional model"
+        artifact_cfg.min_depth, artifact_cfg.max_depth = cfg.data.min_depth, cfg.data.max_depth
     assert not (
         is_finetuning and cfg.finetuning.init_weights is not None
     ), "init_ckpt (reflow) and init_weights (1-RF from pretrained) are exclusive"
@@ -403,6 +408,10 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
             else:
                 x_1 = preprocess(batch)
                 if is_conditional:
+                    if artifact_cfg is not None:
+                        batch["cond_depth"], _ = r2flow.utils.artifacts.inject(
+                            batch["cond_depth"], artifact_cfg
+                        )
                     cond = preprocess(batch, depth_key="cond_depth")
                 if cfg.training.augment:
                     if cond is None:

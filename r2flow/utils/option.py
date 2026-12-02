@@ -64,6 +64,9 @@ class TrainingConfig:
     loss_fn: Literal["l1", "l2", "smooth_l1", "pseudo_huber"] = "l2"
     # Random azimuth roll + horizontal flip (applied identically to x_1 and cond).
     augment: bool = False
+    # Conditional training: synthetic real-sensor artifacts added to the condition
+    # each batch (r2flow/utils/artifacts.py preset name or JSON; "" = off).
+    cond_artifacts: str = ""
 
 
 @dataclass
