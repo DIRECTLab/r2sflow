@@ -57,6 +57,12 @@ PAIR_SOURCE=${PAIR_SOURCE:-prior}
 # region sit at fixed azimuths), so it defaults off there.
 COND_AUGMENT=${COND_AUGMENT:-$([ "$PAIR_SOURCE" = render ] && echo False || echo True)}
 NOISE_NODE=${NOISE_NODE:-bowser}; BRIDGE_NODE=${BRIDGE_NODE:-zengief}
+# Render pairs: extra tools/make_render_pairs.py args, e.g. the dense-grid targets
+#   RENDER_ARGS="--target grid --replay-dir r2flow/data/rosbags/simulated_l2_grid_replay"
+RENDER_ARGS=${RENDER_ARGS:-}
+# Synthetic real-sensor artifacts on the condition (r2flow/utils/artifacts.py preset):
+# COND_ARTIFACTS for training, EVAL_INJECT for the paired evaluation's inputs.
+COND_ARTIFACTS=${COND_ARTIFACTS:-}; EVAL_INJECT=${EVAL_INJECT:-}
 # Sim side: go2w_common_sim (rotary preset, re-projected) or go2w_l2_sim (L2 emulation).
 SIM_DATASET=${SIM_DATASET:-go2w_common_sim}
 OUT=logs/real2sim/${RUN}
@@ -126,8 +132,8 @@ if [ "$PAIR_SOURCE" = render ]; then
 # CPU only: reads both sim datasets, the replay poses and the bags' /tf.
 LIM=""; [ "$SMOKE" = 1 ] && LIM="--limit 8 --episodes hospital_ep000_20260924_152053 hospital_ep009_20260924_161323"
 PR=""
-MERGE=$(submit render_pairs $(dep ${AFTER:-}) --cpus-per-task=16 --mem=32G --time=2:00:00 -- \
-  "python tools/make_render_pairs.py --out ${PAIRS}/ghost ${LIM}")
+MERGE=$(submit render_pairs $(dep ${AFTER:-}) --cpus-per-task=16 --mem=48G --time=6:00:00 -- \
+  "python tools/make_render_pairs.py --out ${PAIRS}/ghost ${RENDER_ARGS} ${LIM}")
 EVAL_SIM=pairs
 else
 EVAL_SIM=${SIM_DATASET}
@@ -144,7 +150,7 @@ fi
 # Main model: ghost composition, noise source (bowser). Few-step variant: bridge source (zengief).
 COND_COMMON="--dataset go2w_pseudoreal --data_dir ${PAIRS}/ghost --cond_channels 1 \
  --resolution 64 1024 --projection spherical-64x1024 --min_depth 0.5 --max_depth 30.0 \
- --train_reflectance False --lr 2e-5 --augment ${COND_AUGMENT} --num_images_training ${COND_IMAGES} \
+ --train_reflectance False --lr 2e-5 --augment ${COND_AUGMENT} ${COND_ARTIFACTS:+--cond_artifacts ${COND_ARTIFACTS}} --num_images_training ${COND_IMAGES} \
  --num_images_lr_warmup ${WARMUP} --num_steps_checkpoint ${CKPT_EVERY} --num_steps_logging ${LOG_EVERY}"
 
 CN=$(submit cond_noise $(dep $MERGE $SIM) --nodelist=${NOISE_NODE} --gres=gpu:nvidia:2 \
@@ -160,7 +166,7 @@ for V in noise bridge; do
     DEP=$([ $V = noise ] && echo $CN || echo $CB)
     submit eval_${V} $(dep $DEP) --gres=gpu:nvidia:1 --cpus-per-task=8 --mem=32G --time=4:00:00 -- \
       "python tools/eval_real2sim.py --ckpt \$(latest ${OUT}/cond_${V}) --pairs ${PAIRS}/ghost \
-       --sim ${EVAL_SIM} --bf16 ${EVAL_ARGS} --out ${OUT}/eval_${V}" >/dev/null
+       --sim ${EVAL_SIM} --bf16 ${EVAL_ARGS} ${EVAL_INJECT:+--inject ${EVAL_INJECT}} --out ${OUT}/eval_${V}" >/dev/null
     # Held-out tail of the bag: the last 20% of sweeps start at message ~2712 (stride 2).
     submit replay_${V} $(dep $DEP) --gres=gpu:nvidia:1 --cpus-per-task=8 --mem=32G --time=2:00:00 -- \
       "python tools/real2sim_node.py bag --ckpt \$(latest ${OUT}/cond_${V}) --steps 4 --bf16 \

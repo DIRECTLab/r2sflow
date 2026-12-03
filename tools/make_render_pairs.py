@@ -30,6 +30,16 @@ Output, in the same layout as tools/make_pseudoreal.py and readable by
     <out>/frames.json, <out>/stats.json, <out>/figures/
 
     python tools/make_render_pairs.py --out r2flow/data/go2w_pseudoreal/render-l2-rotary
+
+`--target grid` instead pairs the two sensors that ../lidargen replay_poses_l2.py
+--target-grid renders on the same mount at the same time: the L2 (input) and a
+noise-free sensor that fires one ray per pixel of the common grid
+(sensors/dense_grid.py, target). Windows match tools/sim_l2_to_r2flow.py (2 scans,
+stride 1). Input and target share pose, time and frame, so no matching or
+transforms are needed, and every pixel is known (valid_sim is all true).
+
+    python tools/make_render_pairs.py --target grid \
+        --replay-dir r2flow/data/rosbags/simulated_l2_grid_replay --out <pairs>
 """
 
 from __future__ import annotations
@@ -135,6 +145,75 @@ def save_figure(path: Path, panels, titles):
     plt.close(fig)
 
 
+def _grid_episode(job):
+    """Pairs for one episode (worker process). Returns (frames, totals, figures written)."""
+    ep, ep_idx, split, args, grid, dmin, dmax = job
+    l2, gr = np.load(ep / "l2_scans.npz"), np.load(ep / "grid_scans.npz")
+    lt, gt = l2["t"], gr["t"]
+    # Each L2 scan's grid scan: the one closest in time (same rotor turn).
+    match = np.clip(np.searchsorted(gt, lt), 1, len(gt) - 1)
+    match = np.where(np.abs(gt[match - 1] - lt) < np.abs(gt[match] - lt), match - 1, match)
+    frames, figs = [], 0
+    tot = {"target_fill": 0.0, "input_fill": 0.0, "dt": 0.0, "n": 0}
+    for k, end in enumerate(list(range(args.window, len(lt) + 1, args.stride))[: args.limit]):
+        start = end - args.window
+        js = match[start:end]
+        dt = float(np.abs(gt[js] - lt[start:end]).max())
+        if dt > args.max_dt:
+            continue
+        xin = l2["points"][l2["offsets"][start]:l2["offsets"][end]].astype(np.float64) * FLIP
+        xt = np.concatenate([gr["points"][gr["offsets"][j]:gr["offsets"][j + 1]] for j in js]).astype(np.float64) * FLIP
+        inp = grid.project(xin, np.zeros(len(xin)), dmin, dmax)[..., lidar_grid.CH_DEPTH]
+        tgt = grid.project(xt, np.zeros(len(xt)), dmin, dmax)[..., lidar_grid.CH_DEPTH]
+        sid = ep_idx * 100_000 + k  # unique across episodes and workers
+        name = f"{sid:07d}_s0.npz"
+        np.savez(args.out / name, depth_sim=tgt[None].astype(np.float32),
+                 depth_pr=inp[None].astype(np.float32), valid_sim=np.ones((1, *tgt.shape), dtype=bool))
+        frames.append({"file_name": name, "sim_sample_id": sid, "seed": 0, "episode": ep.name,
+                       "t_ref": float(np.median(lt[start:end])), "dt": dt, "split": split})
+        tot["target_fill"] += float((tgt > 0).mean())
+        tot["input_fill"] += float((inp > 0).mean())
+        tot["dt"] += dt
+        tot["n"] += 1
+        if figs < max(1, args.figures // 10) and k % 211 == 0:
+            save_figure(args.out / "figures" / f"{split}_{sid:07d}.png", [inp, tgt],
+                        [f"input: L2 sim  fill={(inp > 0).mean():.3f}",
+                         f"target: dense grid, same pose and time  fill={(tgt > 0).mean():.3f}"])
+            figs += 1
+    print(f"{ep.name}: {len(frames)} pairs ({split})", flush=True)
+    return frames, tot
+
+
+def grid_pairs(args, grid: RayGrid, dmin: float, dmax: float) -> None:
+    """Pairs from replay_poses_l2.py --target-grid output (l2_scans.npz + grid_scans.npz),
+    one worker process per episode."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    episodes = sorted(e for e in args.replay_dir.iterdir()
+                      if (e / "l2_scans.npz").exists() and (e / "grid_scans.npz").exists())
+    if args.episodes is not None:
+        episodes = [e for e in episodes if e.name in args.episodes]
+    test_eps = {e.name for e in episodes[len(episodes) - args.test_episodes:]}
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "figures").mkdir(exist_ok=True)
+    jobs = [(ep, i, "test" if ep.name in test_eps else "train", args, grid, dmin, dmax)
+            for i, ep in enumerate(episodes)]
+    frames = []
+    tot = {"target_fill": 0.0, "input_fill": 0.0, "dt": 0.0, "n": 0}
+    with ProcessPoolExecutor(max_workers=min(args.workers, len(jobs))) as pool:
+        for ep_frames, ep_tot in pool.map(_grid_episode, jobs):
+            frames += ep_frames
+            for key in tot:
+                tot[key] += ep_tot[key]
+    (args.out / "frames.json").write_text(json.dumps(frames, indent=1))
+    n = max(tot.pop("n"), 1)
+    stats = {k: v / n for k, v in tot.items()}
+    stats.update(num_pairs=len(frames), num_train=sum(f["split"] == "train" for f in frames),
+                 target="grid", window=args.window, stride=args.stride, test_episodes=sorted(test_eps))
+    (args.out / "stats.json").write_text(json.dumps(stats, indent=1))
+    print(json.dumps(stats, indent=1))
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--l2-dataset", type=Path, default=Path("r2flow/data/go2w_l2_sim/dataset"))
@@ -142,6 +221,12 @@ def main(argv=None) -> None:
     p.add_argument("--replay-dir", type=Path, default=Path("r2flow/data/rosbags/simulated_l2_replay"))
     p.add_argument("--bags-dir", type=Path, default=Path("r2flow/data/rosbags/simulated_bags"))
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--target", choices=("rotary", "grid"), default="rotary",
+                   help="rotary: the old go2w_nav_sim scans, re-projected; grid: dense grid rendered with the L2")
+    p.add_argument("--window", type=int, default=2, help="--target grid: L2 scans per sweep")
+    p.add_argument("--stride", type=int, default=1, help="--target grid: window stride (scans)")
+    p.add_argument("--test-episodes", type=int, default=2, help="--target grid: last N episodes held out")
+    p.add_argument("--workers", type=int, default=10, help="--target grid: episodes processed in parallel")
     p.add_argument("--windows", type=int, default=3, help="L2 sweeps paired with each rotary scan")
     p.add_argument("--max-dt", type=float, default=0.6, help="max |t_L2 - t_rotary| (s)")
     p.add_argument("--rotary-band", type=float, nargs=2, default=(-24.0, 11.0),
@@ -156,6 +241,11 @@ def main(argv=None) -> None:
     info = json.loads((args.l2_dataset / "sensor_info.json").read_text())
     grid = lidar_grid.grid_from_sensor_info(info)
     dmin, dmax = info["min_depth"], info["max_depth"]
+    if args.target == "grid":
+        if args.max_dt == 0.6:
+            args.max_dt = 0.1  # same rotor turn: within a few sim frames
+        grid_pairs(args, grid, dmin, dmax)
+        return
     rays = pixel_rays(grid).reshape(-1, 3) * FLIP  # unflipped L2 sensor frame
     r_mount = l2_mount_rotation()
 
