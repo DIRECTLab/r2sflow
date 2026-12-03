@@ -34,7 +34,8 @@ Output, in the same layout as tools/make_pseudoreal.py and readable by
 `--target grid` instead pairs the two sensors that ../lidargen replay_poses_l2.py
 --target-grid renders on the same mount at the same time: the L2 (input) and a
 noise-free sensor that fires one ray per pixel of the common grid
-(sensors/dense_grid.py, target). Windows match tools/sim_l2_to_r2flow.py (2 scans,
+(sensors/dense_grid.py, target). The few columns that sensor skips are filled
+from their neighbours (fill_dead_columns). Windows match tools/sim_l2_to_r2flow.py (2 scans,
 stride 1). Input and target share pose, time and frame, so no matching or
 transforms are needed, and every pixel is known (valid_sim is all true).
 
@@ -145,6 +146,27 @@ def save_figure(path: Path, panels, titles):
     plt.close(fig)
 
 
+def fill_dead_columns(depth: np.ndarray, max_fill: float = 0.1) -> np.ndarray:
+    """Fill the grid sensor's skipped columns from their neighbours.
+
+    Float rounding in the tick azimuths makes the Dense_Grid sensor land two
+    ticks in one column and skip the next, so a few fixed columns (170, 443,
+    648, 921 at 1024 wide) are empty in every scan. A column counts as dead when
+    at most `max_fill` of its pixels have a return. Each pixel takes the mean of
+    its left and right neighbours when they agree (within 5% + 5 cm), else the
+    nearer one (the projection's nearest-wins rule). It stays empty when either
+    neighbour is empty.
+    """
+    out = depth.copy()
+    dead = np.where((depth > 0).mean(0) <= max_fill)[0]
+    for c in dead:
+        left, right = depth[:, (c - 1) % depth.shape[1]], depth[:, (c + 1) % depth.shape[1]]
+        both = (left > 0) & (right > 0)
+        agree = np.abs(left - right) <= 0.05 * np.minimum(left, right) + 0.05
+        out[:, c] = np.where(both, np.where(agree, 0.5 * (left + right), np.minimum(left, right)), depth[:, c])
+    return out
+
+
 def _grid_episode(job):
     """Pairs for one episode (worker process). Returns (frames, totals, figures written)."""
     ep, ep_idx, split, args, grid, dmin, dmax = job
@@ -164,7 +186,7 @@ def _grid_episode(job):
         xin = l2["points"][l2["offsets"][start]:l2["offsets"][end]].astype(np.float64) * FLIP
         xt = np.concatenate([gr["points"][gr["offsets"][j]:gr["offsets"][j + 1]] for j in js]).astype(np.float64) * FLIP
         inp = grid.project(xin, np.zeros(len(xin)), dmin, dmax)[..., lidar_grid.CH_DEPTH]
-        tgt = grid.project(xt, np.zeros(len(xt)), dmin, dmax)[..., lidar_grid.CH_DEPTH]
+        tgt = fill_dead_columns(grid.project(xt, np.zeros(len(xt)), dmin, dmax)[..., lidar_grid.CH_DEPTH])
         sid = ep_idx * 100_000 + k  # unique across episodes and workers
         name = f"{sid:07d}_s0.npz"
         np.savez(args.out / name, depth_sim=tgt[None].astype(np.float32),

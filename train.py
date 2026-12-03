@@ -42,10 +42,6 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
 
     is_finetuning = cfg.finetuning.init_ckpt is not None
     is_conditional = cfg.model.cond_channels > 0
-    artifact_cfg = r2flow.utils.artifacts.get_config(cfg.training.cond_artifacts)
-    if artifact_cfg is not None:
-        assert is_conditional, "cond_artifacts needs a conditional model"
-        artifact_cfg.min_depth, artifact_cfg.max_depth = cfg.data.min_depth, cfg.data.max_depth
     assert not (
         is_finetuning and cfg.finetuning.init_weights is not None
     ), "init_ckpt (reflow) and init_weights (1-RF from pretrained) are exclusive"
@@ -55,11 +51,22 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
         model, lidar_utils, last_cfg = r2flow.utils.inference.setup_model(
             cfg.finetuning.init_ckpt
         )
+        # Conditional reflow (tools/make_reflow_data.py): the teacher fixes the
+        # condition channels and where x_0 comes from.
+        is_conditional = getattr(model, "cond_channels", 0) > 0
+        cfg.model.cond_channels = last_cfg.model.cond_channels
+        cfg.flow.source = last_cfg.flow.source
+        cfg.flow.bridge_sigma = last_cfg.flow.bridge_sigma
         if cfg.finetuning.k_distil is not None:
             cfg.flow.num_sampling_steps = cfg.finetuning.k_distil
         r2flow.utils.training.show_diff(last_cfg, cfg)
     else:
         assert cfg.finetuning.k_distil is None, "k_distil should be None when 1-RF"
+    artifact_cfg = r2flow.utils.artifacts.get_config(cfg.training.cond_artifacts)
+    if artifact_cfg is not None:
+        assert is_conditional, "cond_artifacts needs a conditional model"
+        assert not is_finetuning, "reflow data already holds the (corrupted) conditions"
+        artifact_cfg.min_depth, artifact_cfg.max_depth = cfg.data.min_depth, cfg.data.max_depth
 
     # =================================================================================
     # Accelerator
@@ -405,6 +412,11 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
             if is_finetuning:
                 x_1 = preprocess(batch[1])
                 x_0 = r2flow.utils.training.restore_x_0(batch[0], x_1.shape[1:], device)
+                if is_conditional:
+                    # Same coupling the teacher integrated (tools/make_reflow_data.py).
+                    cond = preprocess(batch[1], depth_key="cond_depth")
+                    if cfg.flow.source == "bridge":
+                        x_0 = cond + cfg.flow.bridge_sigma * x_0
             else:
                 x_1 = preprocess(batch)
                 if is_conditional:
