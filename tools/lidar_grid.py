@@ -158,3 +158,20 @@ def grid_from_sensor_info(info: dict) -> RayGrid:
         h_up=info["h_up_deg"],
         h_down=info["h_down_deg"],
     )
+
+
+def load_self_mask(path) -> tuple[np.ndarray, float]:
+    """(mask (H, W) bool, max_range m) from tools/make_self_mask.py."""
+    data = np.load(path)
+    return data["mask"].astype(bool), float(data["max_range"])
+
+
+def apply_self_mask(grid: RayGrid, xyz: np.ndarray, mask: np.ndarray, max_range: float) -> np.ndarray:
+    """Drop returns of the robot's own body: points nearer than `max_range` whose
+    grid pixel is in `mask` (tools/make_self_mask.py). `xyz` is in the grid frame.
+    Done before projection, so a far return in a masked pixel is kept."""
+    row, col, inside = grid.row_col(xyz)
+    r = np.linalg.norm(xyz, axis=1)
+    body = inside & (r < max_range)
+    body[body] = mask[row[body], col[body]]
+    return xyz[~body]

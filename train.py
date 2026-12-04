@@ -21,6 +21,8 @@ from tqdm.auto import tqdm
 
 import r2flow.models
 import r2flow.utils
+import r2flow.utils.artifacts
+import r2flow.utils.temporal
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -40,6 +42,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
     # =================================================================================
 
     is_finetuning = cfg.finetuning.init_ckpt is not None
+    is_conditional = cfg.model.cond_channels > 0
     assert not (
         is_finetuning and cfg.finetuning.init_weights is not None
     ), "init_ckpt (reflow) and init_weights (1-RF from pretrained) are exclusive"
@@ -49,11 +52,22 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
         model, lidar_utils, last_cfg = r2flow.utils.inference.setup_model(
             cfg.finetuning.init_ckpt
         )
+        # Conditional reflow (tools/make_reflow_data.py): the teacher fixes the
+        # condition channels and where x_0 comes from.
+        is_conditional = getattr(model, "cond_channels", 0) > 0
+        cfg.model.cond_channels = last_cfg.model.cond_channels
+        cfg.flow.source = last_cfg.flow.source
+        cfg.flow.bridge_sigma = last_cfg.flow.bridge_sigma
         if cfg.finetuning.k_distil is not None:
             cfg.flow.num_sampling_steps = cfg.finetuning.k_distil
         r2flow.utils.training.show_diff(last_cfg, cfg)
     else:
         assert cfg.finetuning.k_distil is None, "k_distil should be None when 1-RF"
+    artifact_cfg = r2flow.utils.artifacts.get_config(cfg.training.cond_artifacts)
+    if artifact_cfg is not None:
+        assert is_conditional, "cond_artifacts needs a conditional model"
+        assert not is_finetuning, "reflow data already holds the (corrupted) conditions"
+        artifact_cfg.min_depth, artifact_cfg.max_depth = cfg.data.min_depth, cfg.data.max_depth
 
     # =================================================================================
     # Accelerator
@@ -141,9 +155,13 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
                 dilation=(1, 1, 1, 1),
                 positional_embedding=cfg.model.coords_encoding,
                 ring=True,
+                cond_channels=cfg.model.cond_channels,
             )
         else:
             raise ValueError(f"Unknown: {cfg.model.architecture}")
+        assert not is_conditional or cfg.model.architecture == "nat_hdit", (
+            "cond_channels is implemented for HDiT only"
+        )
 
         if cfg.finetuning.init_weights is not None:
             # Before model.coords and the EMA copy, so both start from these weights
@@ -245,13 +263,31 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
         dataset = r2flow.utils.training.IndexedSamples(
             sample_dir=cfg.finetuning.sample_dir,
         )
+    elif cfg.data.dataset == "go2w_pseudoreal":
+        assert is_conditional, "go2w_pseudoreal pairs train a conditional model"
+        assert cfg.data.data_dir is not None, "--data_dir <pair dir> is required"
+        if cfg.training.temporal:
+            # Temporal consistency study (r2flow/utils/temporal.py): dense-grid pairs
+            # with tools/make_temporal_index.py poses.
+            mode = {"prevcond": "prevcond", "loss": "pair"}[cfg.training.temporal]
+            if mode == "prevcond":
+                assert cfg.model.cond_channels == 2, "prevcond: input + previous output (--cond_channels 2)"
+            dataset = r2flow.utils.training.TemporalPairs(
+                cfg.data.data_dir, split="train", mode=mode,
+                teacher_dir=cfg.training.temporal_teacher_dir,
+            )
+        else:
+            dataset = r2flow.utils.training.PairedScans(cfg.data.data_dir, split="train")
     else:
+        assert not is_conditional, f"{cfg.data.dataset} has no condition images"
+        extra = {} if cfg.data.data_dir is None else {"data_dir": cfg.data.data_dir}
         dataset = ds.load_dataset(
             path=f"r2flow/data/{cfg.data.dataset}",
             name=cfg.data.projection,
             split=ds.Split.TRAIN,
             num_proc=cfg.training.num_workers,
             trust_remote_code=True,
+            **extra,
         ).with_format("torch")
 
     if accelerator.is_main_process:
@@ -281,18 +317,43 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
     # Utilities
     # =================================================================================
 
-    def preprocess(batch):
+    def preprocess(batch, depth_key: str = "depth"):
         x = []
         if cfg.data.data_format == "cartesian":
+            assert depth_key == "depth", "conditioning supports range formats only"
             mask = lidar_utils.get_mask(batch["depth"])
             x += [batch["xyz"] / lidar_utils.max_depth * mask]
         else:
-            x += [lidar_utils.convert_metric_depth(batch["depth"])]
+            x += [lidar_utils.convert_metric_depth(batch[depth_key].to(device))]
         if cfg.data.train_reflectance:
-            x += [lidar_utils.normalize(batch["reflectance"])]
+            assert depth_key == "depth", "conditioning supports depth-only models"
+            x += [lidar_utils.normalize(batch["reflectance"].to(device))]
         x = torch.cat(x, dim=1)
         x = F.interpolate(x.to(device), size=cfg.data.resolution, mode="nearest-exact")
         return x
+
+    def temporal_consistency_loss(x1_hat, batch, num_cur):
+        """L1 between the current and the warped previous clean-image estimates.
+
+        x1_hat: (2B, 1, H, W) normalised estimates x_t + (1 - t) v, current frames
+        first. Only pixels where the ground truth itself is consistent count:
+        both targets have a return there and the warped previous target agrees
+        with the current one (5% + 5 cm), so true disocclusions are not penalised.
+        """
+        T = batch["T_prev"].to(device)
+        kw = dict(min_depth=cfg.data.min_depth, max_depth=cfg.data.max_depth)
+        gt_cur = batch["depth"].to(device)
+        gt_prev = batch["prev_depth_target"].to(device)
+        cur, prev = x1_hat[:num_cur].clamp(-1, 1), x1_hat[num_cur:]
+        d_prev = r2flow.utils.temporal.to_metric(prev, **kw) * (gt_prev > 0)
+        w = r2flow.utils.temporal.warp_depth(d_prev, T, **kw)
+        with torch.no_grad():
+            wg = r2flow.utils.temporal.fill_holes(r2flow.utils.temporal.warp_depth(gt_prev, T, **kw))
+            agree = (wg > 0) & (gt_cur > 0) & ((wg - gt_cur).abs() < 0.05 * gt_cur + 0.05)
+        mask = agree & (w > 0)
+        if not mask.any():
+            return x1_hat.sum() * 0
+        return (r2flow.utils.temporal.to_norm(w, **kw) - cur).abs()[mask].mean()
 
     def split_channels(image: torch.Tensor):
         range_image, rflct_image = torch.split(image, channels, dim=1)
@@ -343,6 +404,13 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
     # Sampling
     # =================================================================================
 
+    val_cond = None  # conditional: a fixed batch of condition images for logging
+
+    def ema_velocity(t, x):
+        if val_cond is None:
+            return ema.ema_model(t, x)
+        return ema.ema_model(t, x, cond=val_cond)
+
     ode_kwargs = dict(
         y0=torch.randn(
             cfg.training.batch_size // accelerator.num_processes,
@@ -375,23 +443,68 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
             # Training
             # =================================================================================
 
+            cond = None
             if is_finetuning:
                 x_1 = preprocess(batch[1])
                 x_0 = r2flow.utils.training.restore_x_0(batch[0], x_1.shape[1:], device)
+                if is_conditional:
+                    # Same coupling the teacher integrated (tools/make_reflow_data.py).
+                    cond = preprocess(batch[1], depth_key="cond_depth")
+                    if cfg.flow.source == "bridge":
+                        x_0 = cond + cfg.flow.bridge_sigma * x_0
             else:
                 x_1 = preprocess(batch)
-                x_0 = torch.randn_like(x_1)
+                if is_conditional:
+                    if artifact_cfg is not None:
+                        batch["cond_depth"], _ = r2flow.utils.artifacts.inject(
+                            batch["cond_depth"], artifact_cfg
+                        )
+                    cond = preprocess(batch, depth_key="cond_depth")
+                if cfg.training.temporal == "prevcond":
+                    cond = torch.cat([cond, preprocess(batch, depth_key="prev_depth")], dim=1)
+                elif cfg.training.temporal == "loss":
+                    # The previous frames ride along as extra samples (same noise and t).
+                    if artifact_cfg is not None:
+                        batch["prev_cond_depth"], _ = r2flow.utils.artifacts.inject(
+                            batch["prev_cond_depth"], artifact_cfg
+                        )
+                    num_cur = x_1.shape[0]
+                    x_1 = torch.cat([x_1, preprocess(batch, depth_key="prev_depth_target")])
+                    cond = torch.cat([cond, preprocess(batch, depth_key="prev_cond_depth")])
+                if cfg.training.augment:
+                    if cond is None:
+                        (x_1,) = r2flow.utils.training.augment_azimuth(x_1)
+                    else:
+                        x_1, cond = r2flow.utils.training.augment_azimuth(x_1, cond)
+                if is_conditional and cfg.flow.source == "bridge":
+                    x_0 = cond + cfg.flow.bridge_sigma * torch.randn_like(cond)
+                else:
+                    x_0 = torch.randn_like(x_1)
 
+            temporal_loss = cfg.training.temporal == "loss" and not is_finetuning
+            t_sample = timestep_sampler(x_1.shape[0], device=device)
+            if temporal_loss:
+                # Shared noise and t per (current, previous) pair: the noise is fixed
+                # per pixel across frames, as with fixed-noise inference.
+                assert cfg.flow.source == "noise", "temporal loss assumes the noise source"
+                x_0 = torch.cat([x_0[:num_cur], x_0[:num_cur]])
+                t_sample = torch.cat([t_sample[:num_cur], t_sample[:num_cur]])
             t, x_t, u_t = sync(
                 fm.sample_location_and_conditional_flow,
                 x0=x_0,
                 x1=x_1,
-                t=timestep_sampler(x_1.shape[0], device=device),
+                t=t_sample,
             )
 
             with accelerator.accumulate(model):
-                v_t = model(t=t, x=x_t)
+                v_t = model(t=t, x=x_t) if cond is None else model(t=t, x=x_t, cond=cond)
                 loss = loss_fn(v_t, u_t)
+                if temporal_loss:
+                    loss_flow = loss
+                    loss_temp = temporal_consistency_loss(
+                        x_t.float() + (1 - t.float()).view(-1, 1, 1, 1) * v_t.float(), batch, num_cur
+                    )
+                    loss = loss_flow + cfg.training.temporal_weight * loss_temp
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
                     accelerator.clip_grad_norm_(model.parameters(), 1.0)
@@ -406,6 +519,9 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
             global_step += 1
             num_images = global_step * cfg.training.batch_size
             log = {f"training/loss/{cfg.training.loss_fn}": loss.item()}
+            if temporal_loss:
+                log["training/loss/flow"] = loss_flow.item()
+                log["training/loss/temporal"] = loss_temp.item()
             for j, group in enumerate(optimizer.param_groups):
                 log[f"training/lr/{j}"] = group["lr"]
 
@@ -415,11 +531,17 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
 
                 if global_step == 1:
                     log_images(x_1, "dataset", num_images)
+                    if cond is not None:
+                        n_val = ode_kwargs["y0"].shape[0]
+                        val_cond = cond[:n_val].detach().clone()
+                        log_images(val_cond[:, :1], "condition", num_images)  # input channel only
+                        if cfg.flow.source == "bridge":
+                            ode_kwargs["y0"] = val_cond + cfg.flow.bridge_sigma * torch.randn_like(val_cond)
 
                 if global_step % cfg.training.num_steps_logging == 0:
                     ema.ema_model.nfe = 0
                     with torch.no_grad():
-                        x_1_ = torchdiffeq.odeint(func=ema.ema_model, **ode_kwargs)[-1]
+                        x_1_ = torchdiffeq.odeint(func=ema_velocity, **ode_kwargs)[-1]
                     log["validation/nfe"] = ema.ema_model.nfe
                     log_images(x_1_, "sample", num_images)
 
