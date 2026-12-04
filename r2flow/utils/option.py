@@ -67,6 +67,14 @@ class TrainingConfig:
     # Conditional training: synthetic real-sensor artifacts added to the condition
     # each batch (r2flow/utils/artifacts.py preset name or JSON; "" = off).
     cond_artifacts: str = ""
+    # Temporal consistency (go2w_pseudoreal dense-grid pairs with temporal.npz):
+    #   "prevcond": the previous frame's output, warped into this one, is a second
+    #               condition channel (needs --cond_channels 2 and temporal_teacher_dir);
+    #   "loss":     each batch also holds the previous frames, and the two clean-image
+    #               estimates must agree after warping (weight temporal_weight).
+    temporal: str = ""
+    temporal_weight: float = 1.0
+    temporal_teacher_dir: str | None = None
 
 
 @dataclass

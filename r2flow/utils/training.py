@@ -133,6 +133,95 @@ class PairedScans(torch.utils.data.Dataset):
         return f"PairedScans({self.pair_dir}, {len(self)} pairs)"
 
 
+class TemporalPairs(PairedScans):
+    """Dense-grid pairs with their previous frame (tools/make_temporal_index.py).
+
+    mode "prevcond" (train.py --temporal prevcond): adds `prev_depth`, the previous
+    frame's output warped and hole-filled into this frame, as a second condition
+    channel. It is the model's own saved output (tools/make_teacher_outputs.py,
+    `teacher_dir`) with probability p_teacher, the previous ground truth with
+    p_gt, and empty otherwise (also on an episode's first frame), so the model
+    learns to use the hint without depending on it. The transform gets small
+    random errors (`pose_noise`: metres, degrees), as live odometry would.
+
+    mode "pair" (train.py --temporal loss): only frames with a previous frame;
+    adds that frame's `prev_depth_target` and `prev_cond_depth` (unwarped) and
+    `T_prev`, the grid-frame transform previous -> current.
+    """
+
+    def __init__(self, pair_dir, split: str = "train", mode: str = "prevcond", teacher_dir=None,
+                 p_teacher: float = 0.7, p_gt: float = 0.15, pose_noise=(0.01, 0.3)):
+        import json
+
+        import numpy as np
+
+        super().__init__(pair_dir, split)
+        frames = json.loads((self.pair_dir / "frames.json").read_text())
+        index = {f["file_name"]: i for i, f in enumerate(frames)}
+        t = np.load(self.pair_dir / "temporal.npz")
+        self.frames, self.pose, self.prev = frames, t["pose"], t["prev"]
+        self.rows = [index[f["file_name"]] for f in self.items]
+        self.mode = mode
+        if mode == "pair":
+            keep = [k for k, r in enumerate(self.rows) if self.prev[r] >= 0]
+            self.items, self.rows = [self.items[k] for k in keep], [self.rows[k] for k in keep]
+        elif mode != "prevcond":
+            raise ValueError(f"unknown temporal mode {mode!r}")
+        self.teacher_dir = None if teacher_dir is None else Path(teacher_dir)
+        if mode == "prevcond" and self.teacher_dir is None:
+            raise ValueError("prevcond needs teacher_dir (tools/make_teacher_outputs.py)")
+        self.p_teacher, self.p_gt, self.pose_noise = p_teacher, p_gt, pose_noise
+
+    def _transform(self, row: int, noisy: bool):
+        import numpy as np
+
+        from r2flow.utils.temporal import grid_transform
+
+        T = grid_transform(self.pose[self.prev[row]], self.pose[row])
+        if noisy and self.pose_noise is not None:
+            trans, deg = self.pose_noise
+            axis = torch.randn(3, dtype=torch.float64).numpy()
+            axis /= np.linalg.norm(axis)
+            a = np.radians(torch.randn(()).item() * deg)
+            K = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+            jitter = np.eye(4)
+            jitter[:3, :3] = np.eye(3) + np.sin(a) * K + (1 - np.cos(a)) * K @ K
+            jitter[:3, 3] = torch.randn(3, dtype=torch.float64).numpy() * trans
+            T = jitter @ T
+        return torch.from_numpy(T).float()
+
+    def __getitem__(self, idx):
+        import numpy as np
+
+        from r2flow.utils.temporal import fill_holes, warp_depth
+
+        out = super().__getitem__(idx)
+        row = self.rows[idx]
+        j = int(self.prev[row])
+        prev_file = self.frames[j]["file_name"] if j >= 0 else None
+        if self.mode == "pair":
+            data = np.load(self.pair_dir / prev_file)
+            out["prev_depth_target"] = torch.from_numpy(data["depth_sim"].astype("float32"))
+            out["prev_cond_depth"] = torch.from_numpy(data["depth_pr"].astype("float32"))
+            out["T_prev"] = self._transform(row, noisy=False)
+            return out
+        u = torch.rand(()).item()  # torch RNG: reseeded per DataLoader worker
+        prev = None
+        if j >= 0 and u < self.p_teacher:
+            prev = np.load(self.teacher_dir / (Path(prev_file).stem + ".npy")).astype("float32")
+        elif j >= 0 and u < self.p_teacher + self.p_gt:
+            prev = np.load(self.pair_dir / prev_file)["depth_sim"].astype("float32")
+        if prev is None:
+            out["prev_depth"] = torch.zeros_like(out["cond_depth"])
+        else:
+            w = warp_depth(torch.from_numpy(prev)[None], self._transform(row, noisy=True))
+            out["prev_depth"] = fill_holes(w)[0]
+        return out
+
+    def __repr__(self):
+        return f"TemporalPairs({self.pair_dir}, mode={self.mode}, {len(self)} frames)"
+
+
 def augment_azimuth(*images: torch.Tensor, generator=None) -> list[torch.Tensor]:
     """Random azimuth roll + horizontal flip, identical for every image.
 
@@ -219,8 +308,12 @@ def load_pretrained_weights(
     for key, value in src.items():
         if value.shape == dst[key].shape:
             continue
-        if key == "tokenizer.0.weight":  # (D, C, P1, P2)
-            value = value[:, channel_index]
+        if key == "tokenizer.0.weight":  # (D, C, P1, P2): image channels, then cond channels
+            src_cond = int(ckpt["cfg"].get("model", {}).get("cond_channels", 0) or 0)
+            src_image = value.shape[1] - src_cond
+            # Keep the selected image channels and a conditional checkpoint's trained
+            # condition channels; only channels new to this model start at zero.
+            value = torch.cat([value[:, channel_index], value[:, src_image:]], dim=1)
             extra = dst[key].shape[1] - value.shape[1]
             if extra > 0:
                 # Conditioning channels (model.cond_channels) start at zero, so the
