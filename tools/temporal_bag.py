@@ -3,6 +3,8 @@
 
 Topics (sensor_msgs/PointCloud2, frame --frame-id, stamped with each window's t_ref):
     /real2sim/input          the real L2 window, projected onto the common grid
+                             (with --self-mask: after removing the robot's own body;
+                             /real2sim/input_raw then carries the unfiltered window)
     /real2sim/<name>         one topic per --outputs name=path.npz
     --camera-topic           with --camera-bag: copied unchanged from the original
                              recording for the same time span (default the Go2 camera)
@@ -50,6 +52,7 @@ def main(argv=None) -> None:
     p.add_argument("--camera-bag", type=Path, default=None,
                    help="original recording to copy camera messages from (e.g. r2flow/data/rosbags/go2_mocam_loop)")
     p.add_argument("--camera-topic", default="/go2/camera/image_raw")
+    p.add_argument("--self-mask", type=Path, default=None, help="tools/make_self_mask.py output")
     args = p.parse_args(argv)
 
     from rosbags.rosbag2 import Writer
@@ -70,13 +73,21 @@ def main(argv=None) -> None:
     store = get_typestore(Stores.ROS2_HUMBLE)
     with Writer(args.out_bag, version=8) as writer:
         conns = {"input": writer.add_connection("/real2sim/input", "sensor_msgs/msg/PointCloud2", typestore=store)}
+        self_mask = lidar_grid.load_self_mask(args.self_mask) if args.self_mask else None
+        if self_mask is not None:
+            conns["input_raw"] = writer.add_connection("/real2sim/input_raw", "sensor_msgs/msg/PointCloud2",
+                                                       typestore=store)
         for name in outputs:
             conns[name] = writer.add_connection(f"/real2sim/{name}", "sensor_msgs/msg/PointCloud2", typestore=store)
         for k, f in enumerate(frames):
             xyz, _ = lidar_grid.load_scan(root / "velodyne_points" / "data" / f["file_name"])
             r = np.linalg.norm(xyz, axis=1)
             xyz = xyz[(r > 0.5) & (r < 30.0)]
-            clouds = {"input": points(grid.project(xyz, np.zeros(len(xyz)), 0.5, 30.0)[..., lidar_grid.CH_DEPTH])}
+            clouds = {}
+            if self_mask is not None:
+                clouds["input_raw"] = points(grid.project(xyz, np.zeros(len(xyz)), 0.5, 30.0)[..., lidar_grid.CH_DEPTH])
+                xyz = lidar_grid.apply_self_mask(grid, xyz, *self_mask)
+            clouds["input"] = points(grid.project(xyz, np.zeros(len(xyz)), 0.5, 30.0)[..., lidar_grid.CH_DEPTH])
             clouds |= {name: points(v[k].astype(np.float32)) for name, v in outputs.items()}
             ns = int(f["t_ref"] * 1e9)
             for name, pts in clouds.items():

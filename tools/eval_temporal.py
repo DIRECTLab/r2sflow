@@ -158,14 +158,17 @@ def real_sequence(args, device):
     frames = [f for f in json.loads((root / "frames.json").read_text()) if f["split"] == "test"]
     frames = sorted(frames, key=lambda f: f["t_ref"])[: args.max_real]
     grid = lidar_grid.RayGrid(64, 1024, 0.0, -24.0)
+    self_mask = lidar_grid.load_self_mask(args.self_mask) if args.self_mask else None
     clouds, depths = [], []
     for f in frames:
         xyz, _ = lidar_grid.load_scan(root / "velodyne_points" / "data" / f["file_name"])
         r = np.linalg.norm(xyz, axis=1)
         xyz = xyz[(r > 0.5) & (r < 30.0)]
+        if self_mask is not None:
+            xyz = lidar_grid.apply_self_mask(grid, xyz, *self_mask)
         clouds.append(xyz)
         depths.append(grid.project(xyz, np.zeros(len(xyz)), 0.5, 30.0)[..., lidar_grid.CH_DEPTH])
-    cache = args.out / "real_icp.npy"
+    cache = args.out / ("real_icp_selfmask.npy" if self_mask is not None else "real_icp.npy")
     if cache.exists() and len(np.load(cache)) == len(frames):
         Ts = np.load(cache)
     else:
@@ -190,6 +193,8 @@ def main(argv=None) -> None:
     p.add_argument("--max-frames", type=int, default=300, help="per sim test episode")
     p.add_argument("--sim-skip", type=int, default=0)
     p.add_argument("--max-real", type=int, default=339)
+    p.add_argument("--self-mask", type=Path, default=None,
+                   help="tools/make_self_mask.py output: drop the robot's own body from the real inputs")
     p.add_argument("--save-real", action="store_true", help="save real output sequences (float16 npz)")
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--out", type=Path, required=True)
@@ -205,7 +210,7 @@ def main(argv=None) -> None:
     print(f"{args.label}: {sum(map(len, sims))} sim frames in {len(sims)} episodes, {len(real)} real frames, "
           f"{real_info}", flush=True)
 
-    report = {"label": args.label, "ckpt": str(args.ckpt), "steps": args.steps, "warm_steps": args.warm_steps,
+    report = {"label": args.label, "ckpt": str(args.ckpt), "self_mask": str(args.self_mask or ""), "steps": args.steps, "warm_steps": args.warm_steps,
               "inject": args.inject, "real_motion": real_info, "reference": {}, "methods": {}}
     report["reference"]["sim ground truth"] = mean_dict(
         [flicker(gt, seq, gen) for gt, seq in zip(gts, sims)])

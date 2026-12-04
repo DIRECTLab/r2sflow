@@ -37,7 +37,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import r2flow.utils.flow as flow  # noqa: E402
-from lidar_grid import CH_DEPTH, RayGrid  # noqa: E402
+from lidar_grid import CH_DEPTH, RayGrid, apply_self_mask, load_self_mask  # noqa: E402
 from r2flow.utils.inference import setup_model  # noqa: E402
 
 # Ray grid per training dataset; must match r2flow.utils.lidar.SPHERICAL_RAY_ANGLES.
@@ -50,8 +50,10 @@ GRIDS = {
 
 class Real2SimRunner:
     def __init__(self, ckpt, steps=4, device="cuda", bf16=True,
-                 messages_per_scan=8, stride=2, flip_z=True, seed=0):
+                 messages_per_scan=8, stride=2, flip_z=True, seed=0, self_mask=None):
         self.device = torch.device(device)
+        # tools/make_self_mask.py: drop the robot's own body before projection.
+        self.self_mask = load_self_mask(self_mask) if self_mask else None
         self.model, self.lidar_utils, self.cfg = setup_model(ckpt, device=self.device)
         assert self.model.cond_channels == 1, "expected a conditional model"
         self.grid = GRIDS[self.cfg.data.dataset]
@@ -75,8 +77,11 @@ class Real2SimRunner:
         return self.process(np.concatenate(self.window))
 
     def depth_image(self, xyz: np.ndarray) -> torch.Tensor:
+        xyz = xyz * self.zsign
+        if self.self_mask is not None:
+            xyz = apply_self_mask(self.grid, xyz, *self.self_mask)
         image = self.grid.project(
-            xyz * self.zsign, np.zeros(len(xyz)), self.cfg.data.min_depth, self.cfg.data.max_depth
+            xyz, np.zeros(len(xyz)), self.cfg.data.min_depth, self.cfg.data.max_depth
         )
         return torch.from_numpy(image[..., CH_DEPTH])[None, None].to(self.device)
 
@@ -136,7 +141,8 @@ def run_bag(args):
     from rosbags.typesys import Stores, get_typestore
 
     runner = Real2SimRunner(args.ckpt, args.steps, args.device, args.bf16,
-                            args.messages_per_scan, args.stride, not args.no_flip_z)
+                            args.messages_per_scan, args.stride, not args.no_flip_z,
+                            self_mask=args.self_mask)
     store = get_typestore(Stores.ROS2_HUMBLE)
     frame_id = args.frame_id
     latencies, fills = [], []
@@ -187,7 +193,8 @@ def run_ros(args):
     from std_msgs.msg import Header
 
     runner = Real2SimRunner(args.ckpt, args.steps, args.device, args.bf16,
-                            args.messages_per_scan, args.stride, not args.no_flip_z)
+                            args.messages_per_scan, args.stride, not args.no_flip_z,
+                            self_mask=args.self_mask)
 
     def to_msg(xyz, header):
         data = np.ascontiguousarray(xyz, dtype=np.float32)
@@ -232,6 +239,8 @@ def main(argv=None):
     p.add_argument("--messages-per-scan", type=int, default=8)
     p.add_argument("--stride", type=int, default=2)
     p.add_argument("--no-flip-z", action="store_true")
+    p.add_argument("--self-mask", type=Path, default=None,
+                   help="tools/make_self_mask.py output: remove the robot's own body from the input")
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--bag", type=Path, help="bag mode: input rosbag2")
