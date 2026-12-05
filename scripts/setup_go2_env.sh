@@ -39,7 +39,9 @@ export PYTHONNOUSERSITE=1  # `env config vars` only applies from the next activa
 pip install torch==2.11.0 torchvision==0.26.0 --index-url "$JETSON_INDEX"
 pip install "numpy<2" einops==0.6.1 ema-pytorch==0.7.7 torchdiffeq==0.2.4 simple-parsing==0.1.5 \
     accelerate==0.31.0 scipy==1.11.1 kornia==0.7.0 timm==1.0.27 rosbags==0.11.11 \
-    tqdm easydict matplotlib pyyaml lark charset-normalizer cmake ninja
+    pydantic==2.6.3 rich==13.5.1 tqdm easydict matplotlib pyyaml lark charset-normalizer cmake ninja
+# Not installed: datasets, numba, torchsparse and torchcfm. Only the dataset loaders,
+# metrics and training import them, and the robot only runs inference.
 
 python - <<'EOF'
 import torch
