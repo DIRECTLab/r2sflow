@@ -13,7 +13,9 @@ class ModelConfig:
     num_residual_blocks: List[int] = list_field(3, 3, 3, 3)
     gn_num_groups: int = 32 // 4
     gn_eps: float = 1e-6
-    attn_num_heads: List[int] | int = list_field(2, 4, 8, 16)
+    attn_num_heads: List[int] = list_field(2, 4, 8, 16)
+    # HDiT token patch (rows, cols); (1, 8) halves the tokens of the default (1, 4).
+    patch_size: List[int] = list_field(1, 4)
     coords_encoding: Literal[
         "spherical_harmonics",
         "polar_coordinates",
