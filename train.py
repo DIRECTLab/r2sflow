@@ -42,6 +42,11 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
     # =================================================================================
 
     is_finetuning = cfg.finetuning.init_ckpt is not None
+    # Train on saved couplings (sample_dir). With init_ckpt this is reflow/distillation
+    # of that model; without it, a fresh model built from cfg.model learns the couplings:
+    # knowledge distillation into a different (e.g. smaller) student.
+    from_samples = cfg.finetuning.sample_dir is not None
+    is_student = from_samples and not is_finetuning
     is_conditional = cfg.model.cond_channels > 0
     assert not (
         is_finetuning and cfg.finetuning.init_weights is not None
@@ -61,12 +66,12 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
         if cfg.finetuning.k_distil is not None:
             cfg.flow.num_sampling_steps = cfg.finetuning.k_distil
         r2flow.utils.training.show_diff(last_cfg, cfg)
-    else:
+    elif not is_student:
         assert cfg.finetuning.k_distil is None, "k_distil should be None when 1-RF"
     artifact_cfg = r2flow.utils.artifacts.get_config(cfg.training.cond_artifacts)
     if artifact_cfg is not None:
         assert is_conditional, "cond_artifacts needs a conditional model"
-        assert not is_finetuning, "reflow data already holds the (corrupted) conditions"
+        assert not from_samples, "reflow data already holds the (corrupted) conditions"
         artifact_cfg.min_depth, artifact_cfg.max_depth = cfg.data.min_depth, cfg.data.max_depth
 
     # =================================================================================
@@ -152,6 +157,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
                 time_embed_channels=cfg.model.temb_channels,
                 depths=cfg.model.num_residual_blocks,
                 num_heads=cfg.model.attn_num_heads,
+                patch_size=cfg.model.patch_size,
                 dilation=(1, 1, 1, 1),
                 positional_embedding=cfg.model.coords_encoding,
                 ring=True,
@@ -259,7 +265,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
         eps=cfg.training.adam_epsilon,
     )
 
-    if is_finetuning:
+    if from_samples:
         dataset = r2flow.utils.training.IndexedSamples(
             sample_dir=cfg.finetuning.sample_dir,
         )
@@ -444,7 +450,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
             # =================================================================================
 
             cond = None
-            if is_finetuning:
+            if from_samples:
                 x_1 = preprocess(batch[1])
                 x_0 = r2flow.utils.training.restore_x_0(batch[0], x_1.shape[1:], device)
                 if is_conditional:
@@ -481,7 +487,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
                 else:
                     x_0 = torch.randn_like(x_1)
 
-            temporal_loss = cfg.training.temporal == "loss" and not is_finetuning
+            temporal_loss = cfg.training.temporal == "loss" and not from_samples
             t_sample = timestep_sampler(x_1.shape[0], device=device)
             if temporal_loss:
                 # Shared noise and t per (current, previous) pair: the noise is fixed

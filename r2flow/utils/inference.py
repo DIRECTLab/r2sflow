@@ -62,6 +62,8 @@ def setup_model(
             base_channels=cfg.model.base_channels,
             time_embed_channels=cfg.model.temb_channels,
             depths=cfg.model.num_residual_blocks,
+            num_heads=cfg.model.attn_num_heads,
+            patch_size=cfg.model.patch_size,
             dilation=(1, 1, 1, 1),
             positional_embedding=cfg.model.coords_encoding,
             ring=True,
