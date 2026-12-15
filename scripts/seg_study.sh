@@ -13,7 +13,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PAIRS=${PAIRS:-r2flow/data/go2w_pseudoreal/20261203T143749/ghost}
-EXCLUDE=${EXCLUDE:-ryu,adrian,zac,jinkazama,kenmasters}
+# bowser and zengief (RTX PRO 6000 Blackwell) crashed 6 runs with "illegal memory access"
+EXCLUDE=${EXCLUDE:-ryu,adrian,zac,jinkazama,kenmasters,bowser,zengief}
 SMOKE=${SMOKE:-0}
 if [ "$SMOKE" = 1 ]; then OUT=${OUT:-logs/seg/smoke}; ITERS=${ITERS:-300}; EVERY=20; else
     OUT=${OUT:-logs/seg/study}; ITERS=${ITERS:-30000}; EVERY=1; fi
