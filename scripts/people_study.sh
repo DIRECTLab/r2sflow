@@ -167,7 +167,7 @@ if [[ " $STAGES " == *" main "* ]]; then
 fi
 
 if [[ " $STAGES " == *" res "* ]]; then
-    for R in 64x512 32x1024 32x512; do
+    for R in ${RES_LIST:-64x512 32x1024 32x512}; do
         flow_chain $R
         NEW=r2sim_new_${R}${SFX}_s1
         TESTS="dense,$NEW,inj+fill,inj_harsh+fill,r2sim_new_${R}${SFX}_harsh_s1"
