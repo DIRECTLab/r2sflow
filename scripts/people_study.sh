@@ -84,7 +84,7 @@ if [[ " $STAGES " == *" data "* ]]; then
                  python tools/make_render_pairs.py --target grid --replay-dir $OLD_REPLAY --out /dev/null --labels-for $OLD --decimate $D --workers 10")
         fi
         UNION_JOB[$R]=$(sub "merge-$R" "${PEOPLE_JOB[$R]}:$OLDJ" "--partition=debug --exclude=$CPU_EXCLUDE --cpus-per-task=2 --mem=8G --time=1:00:00" \
-            "python tools/merge_pairs.py --out $PD/union_$R --prefixes o_ p_ $OLD $PD/people_$R")
+            "python tools/merge_pairs.py $OLD $PD/people_$R --out $PD/union_$R --prefixes o_ p_")
     done
     echo "data: label=$LABEL people=${PEOPLE_JOB[*]} union=${UNION_JOB[*]}"
 fi
