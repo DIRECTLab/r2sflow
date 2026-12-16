@@ -146,7 +146,7 @@ def save_figure(path: Path, panels, titles):
     plt.close(fig)
 
 
-def fill_dead_columns(depth: np.ndarray, max_fill: float = 0.1) -> np.ndarray:
+def fill_dead_columns(depth: np.ndarray, max_fill: float = 0.1, labels: np.ndarray | None = None):
     """Fill the grid sensor's skipped columns from their neighbours.
 
     Float rounding in the tick azimuths makes the Dense_Grid sensor land two
@@ -156,15 +156,22 @@ def fill_dead_columns(depth: np.ndarray, max_fill: float = 0.1) -> np.ndarray:
     its left and right neighbours when they agree (within 5% + 5 cm), else the
     nearer one (the projection's nearest-wins rule). It stays empty when either
     neighbour is empty.
+
+    With `labels` (per-pixel class image aligned with depth), a filled pixel takes
+    the nearer neighbour's label and (depth, labels) is returned.
     """
     out = depth.copy()
+    lab = None if labels is None else labels.copy()
     dead = np.where((depth > 0).mean(0) <= max_fill)[0]
     for c in dead:
-        left, right = depth[:, (c - 1) % depth.shape[1]], depth[:, (c + 1) % depth.shape[1]]
+        cl, cr = (c - 1) % depth.shape[1], (c + 1) % depth.shape[1]
+        left, right = depth[:, cl], depth[:, cr]
         both = (left > 0) & (right > 0)
         agree = np.abs(left - right) <= 0.05 * np.minimum(left, right) + 0.05
         out[:, c] = np.where(both, np.where(agree, 0.5 * (left + right), np.minimum(left, right)), depth[:, c])
-    return out
+        if lab is not None:
+            lab[:, c] = np.where(both, np.where(left <= right, labels[:, cl], labels[:, cr]), labels[:, c])
+    return out if lab is None else (out, lab)
 
 
 def _grid_episode(job):
@@ -204,6 +211,65 @@ def _grid_episode(job):
             figs += 1
     print(f"{ep.name}: {len(frames)} pairs ({split})", flush=True)
     return frames, tot
+
+
+def _label_episode(job):
+    """Semantic labels for the existing pairs of one episode (worker process).
+
+    Rebuilds each pair's target window exactly as _grid_episode does, projecting the
+    per-point classes of grid_labels.npz (tools/label_grid_scans.py) through the same
+    nearest-wins projection, and checks the rebuilt depth against the stored depth_sim.
+    """
+    ep, frames, args, grid, dmin, dmax = job
+    l2, gr, gl = np.load(ep / "l2_scans.npz"), np.load(ep / "grid_scans.npz"), np.load(ep / "grid_labels.npz")
+    lt, gt, cls = l2["t"], gr["t"], gl["cls"]
+    match = np.clip(np.searchsorted(gt, lt), 1, len(gt) - 1)
+    match = np.where(np.abs(gt[match - 1] - lt) < np.abs(gt[match] - lt), match - 1, match)
+    ends = list(range(args.window, len(lt) + 1, args.stride))
+    out = args.labels_for / "labels"
+    hist = np.zeros(256, np.int64)
+    checked, mismatch = 0, 0.0
+    for n, f in enumerate(frames):
+        end = ends[f["sim_sample_id"] % 100_000]
+        js = match[end - args.window:end]
+        sl = [slice(gr["offsets"][j], gr["offsets"][j + 1]) for j in js]
+        xt = np.concatenate([gr["points"][s] for s in sl]).astype(np.float64) * FLIP
+        lab = np.concatenate([cls[s] for s in sl]).astype(np.float64)
+        img = grid.project(xt, lab, dmin, dmax)
+        tgt, labels = fill_dead_columns(img[..., lidar_grid.CH_DEPTH],
+                                        labels=np.rint(img[..., lidar_grid.CH_REFLECTANCE]).astype(np.uint8))
+        labels[tgt <= 0] = 0
+        np.save(out / (Path(f["file_name"]).stem + ".npy"), labels)
+        hist += np.bincount(labels.ravel(), minlength=256)
+        if n % 25 == 0:  # the rebuilt target must be the stored one
+            stored = np.load(args.labels_for / f["file_name"])["depth_sim"][0]
+            mismatch += float((np.abs(stored - tgt) > 1e-3).mean())
+            checked += 1
+    print(f"{ep.name}: {len(frames)} label images; depth mismatch vs stored "
+          f"{mismatch / max(checked, 1):.2e} (over {checked} checked)", flush=True)
+    return hist, mismatch, checked
+
+
+def label_pairs(args, grid: RayGrid, dmin: float, dmax: float) -> None:
+    from concurrent.futures import ProcessPoolExecutor
+
+    frames = json.loads((args.labels_for / "frames.json").read_text())
+    (args.labels_for / "labels").mkdir(exist_ok=True)
+    by_ep = {}
+    for f in frames:
+        by_ep.setdefault(f["episode"], []).append(f)
+    jobs = [(args.replay_dir / ep, fs, args, grid, dmin, dmax) for ep, fs in sorted(by_ep.items())]
+    hist, mismatch, checked = np.zeros(256, np.int64), 0.0, 0
+    with ProcessPoolExecutor(max_workers=min(args.workers, len(jobs))) as pool:
+        for h, m, c in pool.map(_label_episode, jobs):
+            hist, mismatch, checked = hist + h, mismatch + m, checked + c
+    from semantic_classes import CLASSES
+
+    share = hist[: len(CLASSES)] / hist.sum()
+    stats = {"pairs": len(frames), "depth_mismatch": mismatch / max(checked, 1), "checked": checked,
+             "pixel_share": {CLASSES[i]: round(float(share[i]), 4) for i in range(len(CLASSES))}}
+    (args.labels_for / "labels" / "stats.json").write_text(json.dumps(stats, indent=1))
+    print(json.dumps(stats, indent=1))
 
 
 def grid_pairs(args, grid: RayGrid, dmin: float, dmax: float) -> None:
@@ -258,6 +324,9 @@ def main(argv=None) -> None:
     p.add_argument("--episodes", nargs="*", default=None, help="restrict to these episodes")
     p.add_argument("--limit", type=int, default=None, help="rotary scans per episode (smoke)")
     p.add_argument("--figures", type=int, default=16)
+    p.add_argument("--labels-for", type=Path, default=None,
+                   help="--target grid: write <dir>/labels/<stem>.npy (uint8 classes, tools/semantic_classes.py) "
+                        "for the existing pairs in <dir>, from <replay ep>/grid_labels.npz")
     args = p.parse_args(argv)
 
     info = json.loads((args.l2_dataset / "sensor_info.json").read_text())
@@ -266,6 +335,9 @@ def main(argv=None) -> None:
     if args.target == "grid":
         if args.max_dt == 0.6:
             args.max_dt = 0.1  # same rotor turn: within a few sim frames
+        if args.labels_for is not None:
+            label_pairs(args, grid, dmin, dmax)
+            return
         grid_pairs(args, grid, dmin, dmax)
         return
     rays = pixel_rays(grid).reshape(-1, 3) * FLIP  # unflipped L2 sensor frame
