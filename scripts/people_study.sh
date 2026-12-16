@@ -192,7 +192,7 @@ if [[ " $STAGES " == *" main "* || " $STAGES " == *" res "* ]]; then
         STU_DEPS="$STU_DEPS:${STUDENT_JOB[$R]}"
         BENCH_ARGS="$BENCH_ARGS student_$R=\$(latest $OUT/student_$R) rangenet21_$R=rangenet:21:$R"
     done
-    BENCH=$(sub bench "$STU_DEPS" "$SGPU" "$LATEST python tools/bench_models.py teacher_64x1024=$BRIDGE $BENCH_ARGS > $OUT/bench.md")
+    BENCH=$(sub bench "$STU_DEPS" "$SGPU" "$LATEST python tools/bench_models.py teacher_64x1024=$BRIDGE $BENCH_ARGS | grep -E \"^(\\||GPU|$)\" > $OUT/bench.md")
     SUMMARY=$(sbatch --parsable --job-name=ppl-summary --partition=debug --exclude=$CPU_EXCLUDE --cpus-per-task=2 --mem=8G \
         --time=0:30:00 --dependency=afterany:$(echo "${EVAL_JOBS}:$BENCH" | tr -s ':' | sed 's/^://') --output="$OUT/slurm/summary-%j.out" \
         --wrap="$PRE python tools/summarize_people.py --out $OUT")
