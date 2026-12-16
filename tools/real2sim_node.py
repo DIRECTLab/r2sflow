@@ -22,6 +22,11 @@ Two front ends share `Real2SimRunner`:
       python tools/real2sim_node.py ros --ckpt <cond .pth> --steps 1 --bf16
       subscribes /go2/raw_lidar and /go2/odom, publishes /real2sim/cloud and /real2sim/input
 
+  Semantic labels (optional, RangeNet from tools/train_seg.py): `--seg-ckpt` segments
+  the translated sweep (/real2sim/semantic), `--sparse-seg-ckpt` the raw input
+  (/real2sim/semantic_sparse), so the two can be compared on the same scans. Both
+  are x,y,z,rgb,label clouds coloured by tools/semantic_classes.COLORS.
+
   Offline replay (no ROS install; rosbags + torch): reads a bag, runs the model
   on every sweep, writes a rosbag2 with the input and output clouds for RViz,
   and reports latency.
@@ -129,11 +134,92 @@ class PoseBuffer:
         return T
 
 
+def import_rangenet():
+    """r2flow.metrics.models.rangenet without its package __init__ files.
+
+    Those import every metric backbone (torchsparse, ...), which the robot env does
+    not install; rangenet.py itself needs only torch/torchvision. Registering it under
+    its full name lets tools/eval_seg.py and tools/train_seg.py import it as usual."""
+    import importlib.util
+    import types
+
+    name = "r2flow.metrics.models.rangenet"
+    if name in sys.modules:
+        return sys.modules[name]
+    try:
+        from r2flow.metrics.models import rangenet
+        return rangenet
+    except ImportError:
+        pass
+    for pkg in ("r2flow.metrics", "r2flow.metrics.models"):
+        if pkg not in sys.modules:
+            mod = types.ModuleType(pkg)
+            mod.__path__ = [str(ROOT / pkg.replace(".", "/"))]
+            sys.modules[pkg] = mod
+    spec = importlib.util.spec_from_file_location(name, ROOT / "r2flow/metrics/models/rangenet.py")
+    rangenet = importlib.util.module_from_spec(spec)
+    sys.modules[name] = rangenet
+    spec.loader.exec_module(rangenet)
+    sys.modules["r2flow.metrics.models"].rangenet = rangenet
+    return rangenet
+
+
+class Segmenter:
+    """A RangeNet from tools/train_seg.py on (1, 1, H, W) metric depth -> (H, W) class ids.
+
+    bf16 autocast and channels-last: about 52 ms a sweep for RangeNet21 on the Orin
+    Nano with the rest of the stack running, against 75 ms channels-first and 87 ms
+    in fp16. The network (not the input normalisation, whose torchvision Normalize
+    copies its mean from the CPU) is replayed as a CUDA graph."""
+
+    def __init__(self, ckpt: Path, device: torch.device, cuda_graph: bool = True):
+        import_rangenet()
+        from eval_seg import load_model
+        from semantic_classes import CLASSES, COLORS
+        from train_seg import make_input
+
+        self.model, self.pre, self.train_args = load_model(Path(ckpt), device)
+        self.model = self.model.to(memory_format=torch.channels_last)
+        self.make_input, self.classes = make_input, CLASSES
+        # rgb packed as RViz reads it: 0x00RRGGBB in a float32 field
+        c = COLORS.astype(np.uint32)
+        self.rgb = ((c[:, 0] << 16) | (c[:, 1] << 8) | c[:, 2]).view(np.float32)
+        self.cuda_graph = cuda_graph and device.type == "cuda"
+        self.graph = None
+
+    def net(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=x.is_cuda):
+            return self.model(x).argmax(1)
+
+    @torch.no_grad()
+    def __call__(self, depth: torch.Tensor) -> torch.Tensor:
+        x = self.make_input(depth, self.pre).contiguous(memory_format=torch.channels_last)
+        if not self.cuda_graph:
+            return self.net(x)[0]
+        if self.graph is None:
+            self.static_in = x.clone()
+            side = torch.cuda.Stream(x.device)
+            side.wait_stream(torch.cuda.current_stream(x.device))
+            with torch.cuda.stream(side):
+                for _ in range(2):
+                    self.net(self.static_in)
+            torch.cuda.current_stream(x.device).wait_stream(side)
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph):
+                self.static_out = self.net(self.static_in)
+        self.static_in.copy_(x)
+        self.graph.replay()
+        return self.static_out[0].clone()
+
+
+Sweep = collections.namedtuple("Sweep", "in_xyz out_xyz seconds labels seg_seconds")
+
+
 class Real2SimRunner:
     def __init__(self, ckpt, steps=4, device="cuda", bf16=True,
                  messages_per_scan=8, stride=2, flip_z=True, seed=0, self_mask=None,
                  noise="fixed", cuda_graph=True, temporal_mode="ema", extrinsic=None,
-                 max_jump_m=1.0):
+                 max_jump_m=1.0, seg_ckpt=None, sparse_seg_ckpt=None):
         self.device = torch.device(device)
         # tools/make_self_mask.py: drop the robot's own body before projection.
         self.self_mask = load_self_mask(self_mask) if self_mask else None
@@ -169,6 +255,13 @@ class Real2SimRunner:
         self.depth_kw = dict(min_depth=self.cfg.data.min_depth, max_depth=self.cfg.data.max_depth)
         self.prev_out = self.prev_raw = self.prev_pose = None
         self.stats = collections.Counter()
+        # Semantic segmenters (tools/train_seg.py), each optional:
+        #   "semantic"         on the translated, stabilised sweep (trained on real->sim outputs)
+        #   "semantic_sparse"  on the raw self-masked input (trained on the injected sparse scan)
+        self.segmenters = {}
+        for key, path in (("semantic", seg_ckpt), ("semantic_sparse", sparse_seg_ckpt)):
+            if path:
+                self.segmenters[key] = Segmenter(path, self.device, self.cuda_graph)
 
     def integrate(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         """Euler from t=0 to 1 in `steps` steps, the same as flow.euler_trajectory."""
@@ -224,6 +317,12 @@ class Real2SimRunner:
         pts = xyz.flatten(1).T[keep].cpu().numpy().astype(np.float64)
         return pts * self.zsign  # back to the sensor's own frame
 
+    @staticmethod
+    def point_labels(labels: torch.Tensor, depth: torch.Tensor) -> np.ndarray:
+        """Per-pixel class ids -> one per point of to_points(depth), in the same order."""
+        keep = (depth[0, 0] > 0).flatten()
+        return labels.flatten()[keep].to(torch.uint8).cpu().numpy()
+
     @torch.no_grad()
     def translate(self, depth: torch.Tensor) -> torch.Tensor:
         lu, cfg = self.lidar_utils, self.cfg
@@ -278,9 +377,14 @@ class Real2SimRunner:
         depth = self.depth_image(xyz)
         out = self.stabilise(self.translate(depth), pose)
         out_xyz = self.to_points(out)
+        labels, t_seg = {}, time.perf_counter()
+        for key, seg in self.segmenters.items():
+            source = out if key == "semantic" else depth
+            labels[key] = self.point_labels(seg(source), source)
         if self.device.type == "cuda":
             torch.cuda.synchronize()
-        return self.to_points(depth), out_xyz, time.perf_counter() - t
+        t_end = time.perf_counter()
+        return Sweep(self.to_points(depth), out_xyz, t_end - t, labels, t_end - t_seg)
 
 
 def make_runner(args) -> Real2SimRunner:
@@ -288,25 +392,63 @@ def make_runner(args) -> Real2SimRunner:
                           args.messages_per_scan, args.stride, not args.no_flip_z,
                           self_mask=args.self_mask, noise=args.noise,
                           cuda_graph=not args.no_cuda_graph, temporal_mode=args.temporal,
-                          extrinsic=lidar_extrinsic(yaw_deg=args.lidar_yaw))
+                          extrinsic=lidar_extrinsic(yaw_deg=args.lidar_yaw),
+                          seg_ckpt=args.seg_ckpt, sparse_seg_ckpt=args.sparse_seg_ckpt)
 
 
 # ------------------------------------------------------------------ PointCloud2
-def xyz_fields(PointField):
-    return [PointField(name=n, offset=4 * i, datatype=7, count=1) for i, n in enumerate("xyz")]
+XYZ = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4")])
+# x y z, rgb (0x00RRGGBB in a float32, as RViz reads it), class id, padding to 20 bytes
+XYZ_RGB_LABEL = np.dtype({"names": ["x", "y", "z", "rgb", "label"],
+                          "formats": ["<f4", "<f4", "<f4", "<f4", "u1"],
+                          "offsets": [0, 4, 8, 12, 16], "itemsize": 20})
+_FIELD_TYPE = {"<f4": 7, "|u1": 2}  # sensor_msgs/PointField FLOAT32, UINT8
 
 
-def make_cloud(types, xyz: np.ndarray, frame_id: str, stamp_ns: int):
-    """sensor_msgs/PointCloud2 (float32 x,y,z) for a rosbags typestore."""
+def point_fields(PointField, dtype: np.dtype):
+    return [PointField(name=n, offset=dtype.fields[n][1], datatype=_FIELD_TYPE[dtype.fields[n][0].str], count=1)
+            for n in dtype.names]
+
+
+def pack_points(xyz: np.ndarray, labels: np.ndarray | None = None, rgb: np.ndarray | None = None) -> np.ndarray:
+    """Structured array for a PointCloud2: x,y,z, plus rgb and label when labels are given."""
+    data = np.zeros(len(xyz), XYZ if labels is None else XYZ_RGB_LABEL)
+    data["x"], data["y"], data["z"] = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    if labels is not None:
+        data["label"], data["rgb"] = labels, rgb[labels]
+    return data
+
+
+def make_cloud(types, data: np.ndarray, frame_id: str, stamp_ns: int):
+    """sensor_msgs/PointCloud2 from pack_points() output, for a rosbags typestore."""
     Header, Time = types["std_msgs/msg/Header"], types["builtin_interfaces/msg/Time"]
     PointCloud2, PointField = types["sensor_msgs/msg/PointCloud2"], types["sensor_msgs/msg/PointField"]
-    data = np.ascontiguousarray(xyz, dtype=np.float32)
+    step = data.dtype.itemsize
     return PointCloud2(
         header=Header(stamp=Time(sec=stamp_ns // 10**9, nanosec=stamp_ns % 10**9), frame_id=frame_id),
-        height=1, width=len(data), fields=xyz_fields(PointField), is_bigendian=False,
-        point_step=12, row_step=12 * len(data), data=data.view(np.uint8).reshape(-1),
+        height=1, width=len(data), fields=point_fields(PointField, data.dtype), is_bigendian=False,
+        point_step=step, row_step=step * len(data), data=data.view(np.uint8).reshape(-1),
         is_dense=True,
     )
+
+
+def seg_clouds(runner: Real2SimRunner, sweep: Sweep) -> dict:
+    """topic -> packed labelled points, for every segmenter that ran on this sweep."""
+    out = {}
+    for key, labels in sweep.labels.items():
+        xyz = sweep.out_xyz if key == "semantic" else sweep.in_xyz
+        out[f"/real2sim/{key}"] = pack_points(xyz, labels, runner.segmenters[key].rgb)
+    return out
+
+
+def class_shares(runner: Real2SimRunner, sweep: Sweep) -> str:
+    parts = []
+    for key, labels in sweep.labels.items():
+        classes = runner.segmenters[key].classes
+        share = np.bincount(labels, minlength=len(classes)) / max(len(labels), 1)
+        top = sorted(((s, c) for c, s in zip(classes, share) if s >= 0.05), reverse=True)
+        parts.append(f"{key}: " + " ".join(f"{c} {s:.0%}" for s, c in top))
+    return "; ".join(parts)
 
 
 def run_bag(args):
@@ -332,8 +474,9 @@ def run_bag(args):
         elif args.temporal != "none":
             print(f"no {args.odom_topic} in the bag: sweeps are published unfiltered")
         conns = [c for c in reader.connections if c.topic in (args.topic, args.odom_topic)]
-        conn_in = writer.add_connection("/real2sim/input", "sensor_msgs/msg/PointCloud2", typestore=store)
-        conn_out = writer.add_connection("/real2sim/cloud", "sensor_msgs/msg/PointCloud2", typestore=store)
+        out_topics = ["/real2sim/input", "/real2sim/cloud"] + [f"/real2sim/{k}" for k in runner.segmenters]
+        out_conns = {t: writer.add_connection(t, "sensor_msgs/msg/PointCloud2", typestore=store) for t in out_topics}
+        seg_times, shares = [], {k: [] for k in runner.segmenters}
         i = -1
         # Receive (log) times for both streams, as the live node sees them.
         for conn, logt, raw in reader.messages(connections=conns):
@@ -347,17 +490,21 @@ def run_bag(args):
             if args.start_message is not None and i < args.start_message:
                 continue
             xyz, _ = bag_io.as_xyzi(bag_io.decode_pointcloud(msg))
-            result = runner.push(xyz, logt * 1e-9, poses)
-            if result is None:
+            sweep = runner.push(xyz, logt * 1e-9, poses)
+            if sweep is None:
                 continue
-            in_xyz, out_xyz, sec = result
             if runner.emitted > args.warmup:
-                latencies.append(sec)
-            fills.append((len(in_xyz), len(out_xyz)))
+                latencies.append(sweep.seconds)
+                seg_times.append(sweep.seg_seconds)
+            fills.append((len(sweep.in_xyz), len(sweep.out_xyz)))
+            for key, labels in sweep.labels.items():
+                shares[key].append(np.bincount(labels, minlength=len(runner.segmenters[key].classes)))
             ns = int(bag_io.stamp_seconds(msg.header) * 1e9)
-            for conn_w, pts in ((conn_in, in_xyz), (conn_out, out_xyz)):
-                cloud = make_cloud(store.types, pts, frame_id, ns)
-                writer.write(conn_w, ns, store.serialize_cdr(cloud, "sensor_msgs/msg/PointCloud2"))
+            clouds = {"/real2sim/input": pack_points(sweep.in_xyz), "/real2sim/cloud": pack_points(sweep.out_xyz),
+                      **seg_clouds(runner, sweep)}
+            for topic, data in clouds.items():
+                cloud = make_cloud(store.types, data, frame_id, ns)
+                writer.write(out_conns[topic], ns, store.serialize_cdr(cloud, "sensor_msgs/msg/PointCloud2"))
             if args.limit and runner.emitted >= args.limit:
                 break
     lat = np.array(latencies) if latencies else np.zeros(1)
@@ -374,6 +521,14 @@ def run_bag(args):
         # share of raw returns the warped previous sweep supports; a wrong extrinsic
         # or bad odometry shows up here first
         "temporal_stats": {**s, "support_kept": s["returns_kept"] / max(s["returns_raw"], 1)},
+        "seg_ckpts": {k: str(getattr(args, "seg_ckpt" if k == "semantic" else "sparse_seg_ckpt"))
+                      for k in runner.segmenters},
+        "seg_latency_ms": ({"p50": 1e3 * np.percentile(seg_times, 50), "p95": 1e3 * np.percentile(seg_times, 95)}
+                           if seg_times and runner.segmenters else None),
+        # share of all labelled points per class, over the whole replay
+        "class_share": {k: dict(zip(runner.segmenters[k].classes,
+                                    np.round(np.sum(v, 0) / max(np.sum(v), 1), 4).tolist()))
+                        for k, v in shares.items() if v},
         "sweep_period_ms": 1e3 * args.stride * 0.065,  # utlidar message ~65 ms
         "out_bag": str(out_bag),
     }
@@ -394,19 +549,19 @@ def run_ros(args):
     runner = make_runner(args)
     poses = PoseBuffer() if args.temporal != "none" else None
 
-    def to_msg(xyz, header):
-        data = np.ascontiguousarray(xyz, dtype=np.float32)
+    def to_msg(data, header):
+        step = data.dtype.itemsize
         return PointCloud2(
             header=Header(stamp=header.stamp, frame_id=header.frame_id), height=1,
-            width=len(data), fields=xyz_fields(PointField), is_bigendian=False,
-            point_step=12, row_step=12 * len(data), data=data.tobytes(), is_dense=True,
+            width=len(data), fields=point_fields(PointField, data.dtype), is_bigendian=False,
+            point_step=step, row_step=step * len(data), data=data.tobytes(), is_dense=True,
         )
 
     class Real2SimNode(Node):
         def __init__(self):
             super().__init__("real2sim")
-            self.pub_out = self.create_publisher(PointCloud2, "/real2sim/cloud", 2)
-            self.pub_in = self.create_publisher(PointCloud2, "/real2sim/input", 2)
+            topics = ["/real2sim/input", "/real2sim/cloud"] + [f"/real2sim/{k}" for k in runner.segmenters]
+            self.pubs = {t: self.create_publisher(PointCloud2, t, 2) for t in topics}
             self.create_subscription(PointCloud2, args.topic, self.callback, qos_profile_sensor_data)
             if poses is not None:
                 self.create_subscription(Odometry, args.odom_topic, self.on_odom, 20)
@@ -422,17 +577,20 @@ def run_ros(args):
 
         def callback(self, msg):
             xyz, _ = as_xyzi(decode_pointcloud(msg))
-            result = runner.push(xyz, self.now(), poses)
-            if result is None:
+            sweep = runner.push(xyz, self.now(), poses)
+            if sweep is None:
                 return
-            in_xyz, out_xyz, sec = result
-            self.pub_in.publish(to_msg(in_xyz, msg.header))
-            self.pub_out.publish(to_msg(out_xyz, msg.header))
+            clouds = {"/real2sim/input": pack_points(sweep.in_xyz), "/real2sim/cloud": pack_points(sweep.out_xyz),
+                      **seg_clouds(runner, sweep)}
+            for topic, data in clouds.items():
+                self.pubs[topic].publish(to_msg(data, msg.header))
             s = runner.stats
+            seg = (f"; seg {1e3 * sweep.seg_seconds:.0f} ms ({class_shares(runner, sweep)})"
+                   if sweep.labels else "")
             self.get_logger().info(
-                f"real2sim {len(in_xyz)} -> {len(out_xyz)} pts in {1e3 * sec:.1f} ms; "
+                f"real2sim {len(sweep.in_xyz)} -> {len(sweep.out_xyz)} pts in {1e3 * sweep.seconds:.1f} ms; "
                 f"filtered {s['filtered']}, unfiltered {s['unfiltered']}, "
-                f"support {s['returns_kept'] / max(s['returns_raw'], 1):.2f}",
+                f"support {s['returns_kept'] / max(s['returns_raw'], 1):.2f}{seg}",
                 throttle_duration_sec=2.0)
 
     rclpy.init()
@@ -461,6 +619,12 @@ def main(argv=None):
                    help="check each sweep against the previous one moved by odometry")
     p.add_argument("--lidar-yaw", type=float, default=LIDAR_YAW_DEG,
                    help="utlidar yaw about its own z relative to the URDF radar link (deg)")
+    p.add_argument("--seg-ckpt", type=Path, default=None,
+                   help="tools/train_seg.py model trained on real->sim outputs: segments the "
+                        "translated sweep, published as /real2sim/semantic")
+    p.add_argument("--sparse-seg-ckpt", type=Path, default=None,
+                   help="tools/train_seg.py model trained on sparse scans: segments the raw input, "
+                        "published as /real2sim/semantic_sparse")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--bag", type=Path, help="bag mode: input rosbag2")
     p.add_argument("--out-bag", type=Path, help="bag mode: output rosbag2 directory")
