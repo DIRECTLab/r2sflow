@@ -174,6 +174,16 @@ def fill_dead_columns(depth: np.ndarray, max_fill: float = 0.1, labels: np.ndarr
     return out if lab is None else (out, lab)
 
 
+def coarse_grid(grid: RayGrid, fh: int, fw: int) -> RayGrid:
+    """The grid with every fh-th row and fw-th column. Its rays are exactly the fine grid's
+    rows 0, fh, 2fh, ... and columns 0, fw, ... (same band, step x fh / x fw), so a
+    decimated dense target is what a dense sensor on the coarse grid would measure."""
+    if (fh, fw) == (1, 1):
+        return grid
+    assert grid.height % fh == 0 and grid.width % fw == 0, (grid, fh, fw)
+    return RayGrid(grid.height // fh, grid.width // fw, grid.h_up, grid.h_down)
+
+
 def _grid_episode(job):
     """Pairs for one episode (worker process). Returns (frames, totals, figures written)."""
     ep, ep_idx, split, args, grid, dmin, dmax = job
@@ -192,8 +202,10 @@ def _grid_episode(job):
             continue
         xin = l2["points"][l2["offsets"][start]:l2["offsets"][end]].astype(np.float64) * FLIP
         xt = np.concatenate([gr["points"][gr["offsets"][j]:gr["offsets"][j + 1]] for j in js]).astype(np.float64) * FLIP
-        inp = grid.project(xin, np.zeros(len(xin)), dmin, dmax)[..., lidar_grid.CH_DEPTH]
+        fh, fw = args.decimate
+        inp = coarse_grid(grid, fh, fw).project(xin, np.zeros(len(xin)), dmin, dmax)[..., lidar_grid.CH_DEPTH]
         tgt = fill_dead_columns(grid.project(xt, np.zeros(len(xt)), dmin, dmax)[..., lidar_grid.CH_DEPTH])
+        tgt = tgt[::fh, ::fw]
         sid = ep_idx * 100_000 + k  # unique across episodes and workers
         name = f"{sid:07d}_s0.npz"
         np.savez(args.out / name, depth_sim=tgt[None].astype(np.float32),
@@ -238,6 +250,8 @@ def _label_episode(job):
         img = grid.project(xt, lab, dmin, dmax)
         tgt, labels = fill_dead_columns(img[..., lidar_grid.CH_DEPTH],
                                         labels=np.rint(img[..., lidar_grid.CH_REFLECTANCE]).astype(np.uint8))
+        fh, fw = args.decimate
+        tgt, labels = tgt[::fh, ::fw], np.ascontiguousarray(labels[::fh, ::fw])
         labels[tgt <= 0] = 0
         np.save(out / (Path(f["file_name"]).stem + ".npy"), labels)
         hist += np.bincount(labels.ravel(), minlength=256)
@@ -263,7 +277,7 @@ def label_pairs(args, grid: RayGrid, dmin: float, dmax: float) -> None:
     with ProcessPoolExecutor(max_workers=min(args.workers, len(jobs))) as pool:
         for h, m, c in pool.map(_label_episode, jobs):
             hist, mismatch, checked = hist + h, mismatch + m, checked + c
-    from semantic_classes import CLASSES
+    from semantic_classes import RAW_CLASSES as CLASSES
 
     share = hist[: len(CLASSES)] / hist.sum()
     stats = {"pairs": len(frames), "depth_mismatch": mismatch / max(checked, 1), "checked": checked,
@@ -297,7 +311,9 @@ def grid_pairs(args, grid: RayGrid, dmin: float, dmax: float) -> None:
     n = max(tot.pop("n"), 1)
     stats = {k: v / n for k, v in tot.items()}
     stats.update(num_pairs=len(frames), num_train=sum(f["split"] == "train" for f in frames),
-                 target="grid", window=args.window, stride=args.stride, test_episodes=sorted(test_eps))
+                 target="grid", window=args.window, stride=args.stride, test_episodes=sorted(test_eps),
+                 decimate=list(args.decimate), resolution=[grid.height // args.decimate[0],
+                                                           grid.width // args.decimate[1]])
     (args.out / "stats.json").write_text(json.dumps(stats, indent=1))
     print(json.dumps(stats, indent=1))
 
@@ -314,6 +330,9 @@ def main(argv=None) -> None:
     p.add_argument("--window", type=int, default=2, help="--target grid: L2 scans per sweep")
     p.add_argument("--stride", type=int, default=1, help="--target grid: window stride (scans)")
     p.add_argument("--test-episodes", type=int, default=2, help="--target grid: last N episodes held out")
+    p.add_argument("--decimate", type=int, nargs=2, default=(1, 1), metavar=("FH", "FW"),
+                   help="--target grid: coarser grid, every FH-th row / FW-th column. The L2 input is "
+                        "projected onto the coarse grid; the dense target and labels are decimated")
     p.add_argument("--workers", type=int, default=10, help="--target grid: episodes processed in parallel")
     p.add_argument("--windows", type=int, default=3, help="L2 sweeps paired with each rotary scan")
     p.add_argument("--max-dt", type=float, default=0.6, help="max |t_L2 - t_rotary| (s)")

@@ -109,6 +109,9 @@ class DataConfig:
         "spherical-64x512",
         # go2w_nav_sim: KITTI-360 resolution over -24..+12 deg (see r2flow/data/go2w_nav_sim)
         "spherical-64x1024",
+        # coarser common grids for the on-robot resolution study (tools/make_render_pairs.py --decimate)
+        "spherical-32x1024",
+        "spherical-32x512",
     ] = "spherical-1024"
     resolution: Tuple[int, int] = (64, 1024)
     min_depth: float = 1.45

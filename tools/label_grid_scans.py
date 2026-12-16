@@ -20,6 +20,14 @@ Output, next to grid_scans.npz:
 
     python tools/label_grid_scans.py --mesh logs/seg/hospital_mesh.npz \\
         --replay-dir r2flow/data/rosbags/simulated_l2_grid_replay [--episodes ep0 ep1 ...]
+
+People: when the episode has people.npz (lidargen replay --people), a point becomes
+`person` (obj -2) if it is more than --dynamic-dist from every static surface and
+within --person-radius (xy) of a character root at the scan time, below
+--person-height. People are the only moving objects, so a point off the static
+mesh next to a character is that character. Off-mesh points near no character stay
+`ignore`. The rendered characters trail the logged roots by about 0.2 s
+(--people-lag), so roots are looked up that much earlier than the scan.
 """
 
 from __future__ import annotations
@@ -36,7 +44,15 @@ from scipy.spatial import cKDTree
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from make_render_pairs import Trajectory, l2_mount_rotation  # noqa: E402
-from semantic_classes import CLASSES, IGNORE, class_of  # noqa: E402
+from semantic_classes import IGNORE, PERSON, RAW_CLASSES, class_of  # noqa: E402
+
+
+def people_at(people, t: float) -> np.ndarray:
+    """Character roots (n, 3) at time t, linearly interpolated from people.npz."""
+    pt, pp = people["t"], people["pos"]
+    i = int(np.clip(np.searchsorted(pt, t), 1, len(pt) - 1))
+    a = float(np.clip((t - pt[i - 1]) / max(pt[i] - pt[i - 1], 1e-9), 0, 1))
+    return (1 - a) * pp[i - 1] + a * pp[i]
 
 
 def sample_surface(mesh, spacing: float, rng) -> tuple[np.ndarray, np.ndarray]:
@@ -63,6 +79,13 @@ def main() -> None:
     p.add_argument("--spacing", type=float, default=0.03, help="surface sample spacing (m)")
     p.add_argument("--max-dist", type=float, default=0.15, help="farther than this from any surface -> ignore")
     p.add_argument("--workers", type=int, default=-1)
+    p.add_argument("--dynamic-dist", type=float, default=0.10,
+                   help="person points must be at least this far from the static mesh (m)")
+    p.add_argument("--person-radius", type=float, default=0.6, help="xy radius around a character root (m)")
+    p.add_argument("--person-height", type=float, default=2.0, help="max height above the character root (m)")
+    p.add_argument("--people-lag", type=float, default=0.2,
+                   help="the rendered characters trail their logged roots by this much (s); measured 0.19 s "
+                        "from cluster centroids vs walking direction on the smoke episode")
     args = p.parse_args()
 
     mesh = np.load(args.mesh)
@@ -83,6 +106,8 @@ def main() -> None:
         mount = scans["mount"].astype(np.float64)
         obj = np.full(len(points), -1, np.int16)
         dist = np.zeros(len(points), np.float16)
+        people = np.load(d / "people.npz") if (d / "people.npz").exists() else None
+        root_err = []
         t1 = time.time()
         for s in range(len(times)):
             sl = slice(off[s], off[s + 1])
@@ -91,16 +116,39 @@ def main() -> None:
             dd, ii = tree.query(world, k=1, workers=args.workers)
             obj[sl] = np.where(dd <= args.max_dist, pobj[ii], -1)
             dist[sl] = np.minimum(dd, 60000).astype(np.float16)
+            if people is not None:
+                roots = people_at(people, float(times[s]) - args.people_lag)
+                roots = roots[np.isfinite(roots).all(1)]
+                off_mesh = np.flatnonzero(dd > args.dynamic_dist)
+                if len(roots) and len(off_mesh):
+                    w = world[off_mesh]
+                    dxy = np.hypot(w[:, None, 0] - roots[None, :, 0], w[:, None, 1] - roots[None, :, 1])
+                    k = dxy.argmin(1)
+                    dz = w[:, 2] - roots[k, 2]
+                    hit = (dxy[np.arange(len(k)), k] < args.person_radius) & (dz > -0.1) & (dz < args.person_height)
+                    obj[sl.start + off_mesh[hit]] = -2
+                    root_err.extend(dxy[np.arange(len(k)), k][hit].tolist())
         cls = np.where(obj >= 0, obj_cls[np.maximum(obj, 0)], IGNORE).astype(np.uint8)
+        cls[obj == -2] = PERSON
         np.savez(d / "grid_labels.npz", cls=cls, obj=obj, dist=dist, objects=objects)
         df = dist.astype(np.float32)
-        hist = np.bincount(cls, minlength=len(CLASSES)) / len(cls)
-        report[ep] = dict(points=int(len(cls)), scans=int(len(times)), dist_median_m=float(np.median(df)),
-                          dist_p95_m=float(np.percentile(df, 95)), ignored=float((obj < 0).mean()),
-                          classes={CLASSES[i]: round(float(hist[i]), 4) for i in range(len(CLASSES))})
+        C = RAW_CLASSES
+        hist = np.bincount(cls, minlength=len(C)) / len(cls)
+        static = obj >= 0
+        report[ep] = dict(points=int(len(cls)), scans=int(len(times)),
+                          dist_median_m=float(np.median(df[static])), dist_p95_m=float(np.percentile(df[static], 95)),
+                          ignored=float((cls == IGNORE).mean()),
+                          classes={C[i]: round(float(hist[i]), 5) for i in range(len(C))})
+        if people is not None:
+            n_person = np.array([np.sum(cls[off[s]:off[s + 1]] == PERSON) for s in range(len(times))])
+            report[ep]["people"] = dict(
+                n=int(people["pos"].shape[1]), scans_with_person=float((n_person > 0).mean()),
+                scans_with_200=float((n_person >= 200).mean()), person_pts_per_scan_median=float(np.median(n_person)),
+                root_xy_err_median_m=float(np.median(root_err)) if root_err else None)
+            print(f"{ep}: people {report[ep]['people']}", flush=True)
         print(f"{ep}: {len(times)} scans {len(cls)} pts in {time.time() - t1:.0f}s; distance median "
               f"{np.median(df) * 100:.1f} cm p95 {np.percentile(df, 95) * 100:.1f} cm; ignored {(obj < 0).mean():.2%}; "
-              + " ".join(f"{CLASSES[i]}={hist[i]:.3f}" for i in range(len(CLASSES))), flush=True)
+              + " ".join(f"{C[i]}={hist[i]:.4f}" for i in range(len(C))), flush=True)
     out = args.replay_dir / "grid_labels_report.json"
     if out.exists():
         report = {**json.loads(out.read_text()), **report}

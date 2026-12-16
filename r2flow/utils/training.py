@@ -280,8 +280,10 @@ def load_pretrained_weights(
     image channels; they keep the checkpoint channels in `channel_index` (e.g.
     [0] to keep depth from a depth+reflectance model). Extra tokenizer input
     channels (a conditional model's `cond_channels`) are zero-initialised. The `coords` buffer is
-    skipped since the caller sets the target sensor's ray angles. Any other
-    mismatch raises instead of silently loading a partial model.
+    skipped since the caller sets the target sensor's ray angles. A learnable
+    positional table at another token resolution is resized bilinearly (resolution
+    study: a 64 x 1024 model initialises a 32 x 512 one). Any other mismatch raises
+    instead of silently loading a partial model.
     """
     from .option import DefaultConfig
 
@@ -319,6 +321,13 @@ def load_pretrained_weights(
                 # Conditioning channels (model.cond_channels) start at zero, so the
                 # conditional model is initially exactly the pretrained one.
                 value = torch.cat([value, value.new_zeros(value.shape[0], extra, *value.shape[2:])], dim=1)
+        elif value.ndim == 4 and key.endswith("embedding") and value.shape[0] == 1 \
+                and value.shape[-1] == dst[key].shape[-1]:
+            # Learnable positional table (1, h, w, D) over tokens: a model at another
+            # resolution starts from the table resized to its token grid.
+            value = torch.nn.functional.interpolate(
+                value.permute(0, 3, 1, 2).float(), size=tuple(dst[key].shape[1:3]),
+                mode="bilinear", align_corners=False).permute(0, 2, 3, 1).to(value.dtype)
         elif key == "detokenizer.1.weight":  # (P1 * P2 * C, D), laid out (P1 P2 C)
             value = value.view(num_patch, -1, value.shape[-1])[:, channel_index]
             value = value.reshape(-1, value.shape[-1])

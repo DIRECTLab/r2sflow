@@ -9,7 +9,7 @@ For every pair in <pairs>/frames.json (one split or all):
     <pairs>/seg_inputs/r2sim_<name>/<stem>.npy that input translated by a real->sim model,
                                                --steps Euler steps, fixed noise per frame
 
-All are metric depth (64, 1024) float16, 0 = no return. The injected input is written
+All are metric depth (H, W) float16, 0 = no return. The injected input is written
 once and reused, so every real->sim model sees exactly the same pseudo-real scan.
 
     python tools/make_seg_inputs.py --pairs <pair dir> --ckpt <real2sim .pth> --name b64_s1 --steps 1
@@ -35,8 +35,8 @@ INJECT_SEED = 50_000  # + sim_sample_id
 NOISE_SEED = 60_000  # + sim_sample_id
 
 
-def injected(pairs: Path, f: dict, acfg, device) -> np.ndarray:
-    out = pairs / "seg_inputs" / "inj" / (Path(f["file_name"]).stem + ".npy")
+def injected(pairs: Path, f: dict, acfg, device, name: str = "inj") -> np.ndarray:
+    out = pairs / "seg_inputs" / name / (Path(f["file_name"]).stem + ".npy")
     if out.exists():
         return np.load(out).astype(np.float32)
     depth = torch.from_numpy(np.load(pairs / f["file_name"])["depth_pr"]).to(device)[None]
@@ -54,7 +54,10 @@ def main() -> None:
     p.add_argument("--name", default=None, help="output folder suffix, e.g. b64_s1")
     p.add_argument("--steps", type=int, default=1)
     p.add_argument("--inj-only", action="store_true")
-    p.add_argument("--inject", default="l2_ghosts")
+    p.add_argument("--inject", default="l2_ghosts", help="artifact preset name or JSON (r2flow/utils/artifacts.py)")
+    p.add_argument("--inj-name", default="inj",
+                   help="folder for the injected inputs; another name with another --inject gives a shifted "
+                        "sensor for domain-gap tests (e.g. inj_harsh)")
     p.add_argument("--split", default="all", help="train, test or all")
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--shard", type=int, default=0)
@@ -67,10 +70,10 @@ def main() -> None:
     acfg = artifacts.get_config(args.inject)
     frames = json.loads((args.pairs / "frames.json").read_text())
     items = [f for f in frames if args.split == "all" or f["split"] == args.split][args.shard::args.num_shards]
-    (args.pairs / "seg_inputs" / "inj").mkdir(parents=True, exist_ok=True)
+    (args.pairs / "seg_inputs" / args.inj_name).mkdir(parents=True, exist_ok=True)
     if args.inj_only:
         for i, f in enumerate(items):
-            injected(args.pairs, f, acfg, device)
+            injected(args.pairs, f, acfg, device, args.inj_name)
             if i % 1000 == 0:
                 print(f"  {i}/{len(items)}", flush=True)
         print("done", flush=True)
@@ -86,7 +89,8 @@ def main() -> None:
     print(f"{len(items)} frames -> {out} ({args.steps} steps, source {cfg.flow.source})", flush=True)
     for start in range(0, len(items), args.batch_size):
         batch = items[start:start + args.batch_size]
-        cond_depth = torch.stack([torch.from_numpy(injected(args.pairs, f, acfg, device))[None] for f in batch]).to(device)
+        cond_depth = torch.stack([torch.from_numpy(injected(args.pairs, f, acfg, device, args.inj_name))[None]
+                                  for f in batch]).to(device)
         cond = flow.encode(lidar_utils, cond_depth, None, cfg.data.data_format, False)
         noise = torch.stack([torch.randn(cond.shape[1:], generator=torch.Generator(device=device).manual_seed(
             NOISE_SEED + f["sim_sample_id"]), device=device) for f in batch])

@@ -19,7 +19,7 @@ cd "$(dirname "$0")/.."
 R2S=$(pwd)
 LIDARGEN=${LIDARGEN:-$(cd ../lidargen && pwd)}
 EPDIR=${EPDIR:-r2flow/data/rosbags/simulated_l2_replay}
-EXCLUDE=${EXCLUDE:-ryu,adrian,zac,jinkazama,kenmasters}
+EXCLUDE=${EXCLUDE:-ryu,adrian,zac,jinkazama,kenmasters,bowser,zengief}
 REPLAY_ARGS=${REPLAY_ARGS:-}
 CONVERT_ON=${CONVERT:-1}
 mkdir -p logs/l2sim
