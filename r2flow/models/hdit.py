@@ -76,8 +76,10 @@ class AxialRoPE(nn.Module):
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         coords = einops.rearrange(coords, "b c h w -> b h w c")
-        radian_h = coords[..., None, [0]] * self.freqs_h
-        radian_w = coords[..., None, [1]] * self.freqs_w
+        # Slices, not [0]/[1]: a list index is a CPU tensor, copied to the GPU with a
+        # sync on every call. That stalls each attention block and breaks CUDA graphs.
+        radian_h = coords[..., None, 0:1] * self.freqs_h
+        radian_w = coords[..., None, 1:2] * self.freqs_w
         return torch.cat((radian_h, radian_w), dim=-1)
 
     @staticmethod

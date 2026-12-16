@@ -52,17 +52,6 @@ from r2flow.utils import artifacts, temporal  # noqa: E402
 from r2flow.utils.inference import setup_model  # noqa: E402
 
 
-def support_filter(d: torch.Tensor, w: torch.Tensor, rel: float = 0.05, abs_m: float = 0.10) -> torch.Tensor:
-    """Keep returns of d (1,1,H,W) with a return of w within rel*d + abs_m in their 3x3
-    window, or with no return of w in that window at all (nothing to check against)."""
-    pad = F.pad(F.pad(w, (1, 1, 0, 0), mode="circular"), (0, 0, 1, 1))
-    nb = F.unfold(pad, 3).view(1, 9, *d.shape[-2:])
-    has = nb > 0
-    diff = torch.where(has, (nb - d).abs(), torch.full_like(nb, float("inf"))).min(1, keepdim=True).values
-    keep = (d > 0) & ((diff < rel * d + abs_m) | ~has.any(1, keepdim=True))
-    return d * keep
-
-
 class Runner:
     def __init__(self, model, lidar_utils, cfg, args, device):
         self.model, self.lu, self.cfg, self.args, self.device = model, lidar_utils, cfg, args, device
@@ -105,11 +94,9 @@ class Runner:
                 out = self.integrate(noise, cond, 0.0, self.args.steps)
             raw = out
             if method in ("filter", "ema") and T is not None:
-                out = support_filter(out, temporal.warp_depth(prev_raw, T, **self.kw))
+                out = temporal.support_filter(out, temporal.warp_depth(prev_raw, T, **self.kw))
                 if method == "ema":
-                    wf = temporal.warp_depth(prev_out, T, **self.kw)
-                    agree = (out > 0) & (wf > 0) & ((out - wf).abs() < 0.05 * out + 0.10)
-                    out = torch.where(agree, 0.5 * (out + wf), out)
+                    out = temporal.ema_fuse(out, temporal.warp_depth(prev_out, T, **self.kw))
             torch.cuda.synchronize()
             lat.append(1000 * (time.perf_counter() - t0))
             outs.append(out)

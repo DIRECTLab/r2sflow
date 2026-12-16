@@ -12,7 +12,9 @@ Used by the temporal-consistency study:
     flicker metrics;
   * to_norm / to_metric: differentiable versions of LiDARUtility's logscale
     convert/restore (those run under no_grad);
-  * temporal_metrics: how much an output sequence changes beyond the true motion.
+  * temporal_metrics: how much an output sequence changes beyond the true motion;
+  * support_filter / ema_fuse: the "filter" and "ema" inference options
+    (tools/eval_temporal.py, tools/real2sim_node.py).
 """
 
 from __future__ import annotations
@@ -76,6 +78,28 @@ def fill_holes(depth: torch.Tensor, iters: int = 2, min_neighbours: int = 3) -> 
         count = F.avg_pool2d((pad > 0).float(), 3, 1) * 9
         depth = torch.where(empty & (count >= min_neighbours) & torch.isfinite(nearest), nearest, depth)
     return depth
+
+
+def support_filter(d: torch.Tensor, w: torch.Tensor, rel: float = 0.05, abs_m: float = 0.10) -> torch.Tensor:
+    """Keep returns of d (1,1,H,W) with a return of w within rel*d + abs_m in their 3x3
+    window, or with no return of w in that window at all (nothing to check against).
+
+    w is the previous raw output warped into this frame: a return the model draws in
+    one frame but not where the last frame saw the same place is dropped as flicker.
+    """
+    pad = F.pad(F.pad(w, (1, 1, 0, 0), mode="circular"), (0, 0, 1, 1))
+    nb = F.unfold(pad, 3).view(1, 9, *d.shape[-2:])
+    has = nb > 0
+    diff = torch.where(has, (nb - d).abs(), torch.full_like(nb, float("inf"))).min(1, keepdim=True).values
+    keep = (d > 0) & ((diff < rel * d + abs_m) | ~has.any(1, keepdim=True))
+    return d * keep
+
+
+def ema_fuse(d: torch.Tensor, w: torch.Tensor, rel: float = 0.05, abs_m: float = 0.10) -> torch.Tensor:
+    """Average returns of d with the previous fused output warped into this frame (w)
+    where both have a return within rel*d + abs_m of each other; elsewhere keep d."""
+    agree = (d > 0) & (w > 0) & ((d - w).abs() < rel * d + abs_m)
+    return torch.where(agree, 0.5 * (d + w), d)
 
 
 def to_norm(depth: torch.Tensor, min_depth: float = 0.5, max_depth: float = 30.0) -> torch.Tensor:

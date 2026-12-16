@@ -7,16 +7,25 @@ messages in a sliding window, flip z (the utlidar frame is z-down), project onto
 the shared -24..0 deg grid, translate with the model, then unproject and flip z
 back so the output cloud is in the input's frame.
 
+With odometry (`--odom-topic`, default /go2/odom) each output is also checked
+against the previous one, moved by the robot's motion (`--temporal`, as in
+tools/eval_temporal.py): "filter" drops returns the previous raw output does not
+support, "ema" also averages returns that agree with the previous fused output.
+The lidar is not in the TF tree, so its pose on the body is a fixed extrinsic:
+the URDF `radar` link rotated by `--lidar-yaw` about its own z (from
+tools/calib_lidar_yaw.py). Without a pose for a sweep, the history is reset and
+that sweep is published unfiltered.
+
 Two front ends share `Real2SimRunner`:
 
   ROS 2 node (needs rclpy *and* torch in one environment):
-      python tools/real2sim_node.py ros --ckpt <cond .pth>
-      subscribes /go2/raw_lidar, publishes /real2sim/cloud and /real2sim/input
+      python tools/real2sim_node.py ros --ckpt <cond .pth> --steps 1 --bf16
+      subscribes /go2/raw_lidar and /go2/odom, publishes /real2sim/cloud and /real2sim/input
 
   Offline replay (no ROS install; rosbags + torch): reads a bag, runs the model
   on every sweep, writes a rosbag2 with the input and output clouds for RViz,
   and reports latency.
-      python tools/real2sim_node.py bag --ckpt <cond .pth> \
+      python tools/real2sim_node.py bag --ckpt <cond .pth> --steps 1 --bf16 \
           --bag r2flow/data/rosbags/go2_mocam_loop --out-bag logs/real2sim_replay
 """
 
@@ -38,6 +47,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import r2flow.utils.flow as flow  # noqa: E402
 from lidar_grid import CH_DEPTH, RayGrid, apply_self_mask, load_self_mask  # noqa: E402
+from r2flow.utils import temporal  # noqa: E402
 from r2flow.utils.inference import setup_model  # noqa: E402
 
 # Ray grid per training dataset; must match r2flow.utils.lidar.SPHERICAL_RAY_ANGLES.
@@ -47,10 +57,83 @@ GRIDS = {
     "go2w_l2_sim": RayGrid(64, 1024, h_up=0.0, h_down=-24.0),
 }
 
+# base_link -> utlidar: the URDF radar_joint (xyz, rpy) and the yaw about the sensor's
+# own z that tools/calib_lidar_yaw.py measured from the floor (1.1 deg median error
+# on rosbag2_2026_12_02-13_17_20; the URDF orientation alone is 24 deg off).
+RADAR_XYZ = (0.28945, 0.0, -0.046825)
+RADAR_RPY = (0.0, 2.8782, 0.0)
+LIDAR_YAW_DEG = 242.0
+
+
+def rot_rpy(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """URDF fixed-axis roll-pitch-yaw: R = Rz(yaw) Ry(pitch) Rx(roll)."""
+    cr, sr, cp, sp, cy, sy = np.cos(roll), np.sin(roll), np.cos(pitch), np.sin(pitch), np.cos(yaw), np.sin(yaw)
+    return np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                     [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                     [-sp, cp * sr, cp * cr]])
+
+
+def lidar_extrinsic(xyz=RADAR_XYZ, rpy=RADAR_RPY, yaw_deg=LIDAR_YAW_DEG) -> np.ndarray:
+    """4x4 base_link <- utlidar (points in the lidar frame to points in base_link)."""
+    T = np.eye(4)
+    T[:3, :3] = rot_rpy(*rpy) @ rot_rpy(0.0, 0.0, np.radians(yaw_deg))
+    T[:3, 3] = xyz
+    return T
+
+
+def quat_matrix(q) -> np.ndarray:
+    x, y, z, w = q / np.linalg.norm(q)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+class PoseBuffer:
+    """Recent odometry (time, position, quaternion xyzw), interpolated at any time inside it.
+
+    /go2/odom comes over WebRTC in bursts, stamped on arrival: median 13 ms apart, but
+    gaps of 0.25-0.5 s are common (165 in the 85 s of rosbag2_2026_12_02-13_17_20).
+    max_gap 0.6 s bridges them; at 0.25 s two thirds of the sweeps went unfiltered.
+    """
+
+    def __init__(self, seconds: float = 5.0, max_gap: float = 0.6):
+        self.items = collections.deque()
+        self.seconds, self.max_gap = seconds, max_gap
+
+    def add(self, t: float, pos, quat):
+        self.items.append((t, np.asarray(pos, float), np.asarray(quat, float)))
+        while self.items and self.items[0][0] < t - self.seconds:
+            self.items.popleft()
+
+    def at(self, t: float) -> np.ndarray | None:
+        """4x4 base -> odom at time t, or None if t is not bracketed closely enough."""
+        if not self.items:
+            return None
+        ts = np.array([i[0] for i in self.items])
+        k = int(np.searchsorted(ts, t))
+        if k == 0 or k == len(ts):  # outside: allow a short extrapolation-free hold
+            j = 0 if k == 0 else len(ts) - 1
+            if abs(ts[j] - t) > self.max_gap:
+                return None
+            a = b = self.items[j]
+            f = 0.0
+        else:
+            a, b = self.items[k - 1], self.items[k]
+            if b[0] - a[0] > self.max_gap:
+                return None
+            f = (t - a[0]) / max(b[0] - a[0], 1e-9)
+        qb = b[2] if np.dot(a[2], b[2]) >= 0 else -b[2]  # nlerp: fine over one odom period
+        T = np.eye(4)
+        T[:3, :3] = quat_matrix((1 - f) * a[2] + f * qb)
+        T[:3, 3] = (1 - f) * a[1] + f * b[1]
+        return T
+
 
 class Real2SimRunner:
     def __init__(self, ckpt, steps=4, device="cuda", bf16=True,
-                 messages_per_scan=8, stride=2, flip_z=True, seed=0, self_mask=None):
+                 messages_per_scan=8, stride=2, flip_z=True, seed=0, self_mask=None,
+                 noise="fixed", cuda_graph=True, temporal_mode="ema", extrinsic=None,
+                 max_jump_m=1.0):
         self.device = torch.device(device)
         # tools/make_self_mask.py: drop the robot's own body before projection.
         self.self_mask = load_self_mask(self_mask) if self_mask else None
@@ -60,21 +143,71 @@ class Real2SimRunner:
         assert (self.grid.height, self.grid.width) == tuple(self.cfg.data.resolution)
         self.steps, self.bf16, self.flip_z = steps, bf16, flip_z
         self.window = collections.deque(maxlen=messages_per_scan)
+        self.times = collections.deque(maxlen=messages_per_scan)
         self.stride = stride
         self.since_emit = 0
         self.emitted = 0
         self.generator = torch.Generator(device=self.device).manual_seed(seed)
         self.zsign = np.array([1.0, 1.0, -1.0 if flip_z else 1.0])
+        # "fixed" reuses one noise draw for every sweep, which flickers less than a
+        # fresh draw (tools/eval_temporal.py).
+        assert noise in ("fixed", "fresh"), noise
+        self.noise_mode = noise
+        self.fixed_noise = torch.randn((1, 1, *self.cfg.data.resolution),
+                                       generator=self.generator, device=self.device)
+        # On a Jetson the CPU, not the GPU, sets the pace at batch 1: launching the
+        # kernels of one step takes longer than running them. A CUDA graph replays
+        # the whole Euler integration as one launch (about 2x faster per step on the
+        # Orin Nano for the b64 student). Captured on the first sweep.
+        self.cuda_graph = cuda_graph and self.device.type == "cuda"
+        self.graph = None
+        # Temporal filtering against the previous sweep, moved by odometry.
+        assert temporal_mode in ("none", "filter", "ema"), temporal_mode
+        self.temporal_mode = temporal_mode
+        self.extrinsic = lidar_extrinsic() if extrinsic is None else extrinsic
+        self.max_jump_m = max_jump_m
+        self.depth_kw = dict(min_depth=self.cfg.data.min_depth, max_depth=self.cfg.data.max_depth)
+        self.prev_out = self.prev_raw = self.prev_pose = None
+        self.stats = collections.Counter()
 
-    def push(self, xyz: np.ndarray):
-        """Add one message; returns (input_xyz, output_xyz, seconds) when a sweep is due."""
+    def integrate(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        """Euler from t=0 to 1 in `steps` steps, the same as flow.euler_trajectory."""
+        dt = 1.0 / self.steps
+        for i in range(self.steps):
+            t = torch.full((x.shape[0],), i * dt, device=x.device, dtype=x.dtype)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.bf16):
+                v = self.model(t, x, cond=cond).float()
+            x = x + dt * v
+        return x
+
+    def capture(self, x: torch.Tensor, cond: torch.Tensor):
+        """Record integrate() into a CUDA graph with static input and output buffers."""
+        self.static_x, self.static_cond = x.clone(), cond.clone()
+        side = torch.cuda.Stream(self.device)
+        side.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side):  # warm-up outside the graph (cuDNN autotuning etc.)
+            for _ in range(2):
+                self.integrate(self.static_x, self.static_cond)
+        torch.cuda.current_stream(self.device).wait_stream(side)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.static_out = self.integrate(self.static_x, self.static_cond)
+
+    def push(self, xyz: np.ndarray, stamp: float = 0.0, poses: PoseBuffer | None = None):
+        """Add one message received at `stamp` (s). Returns (input_xyz, output_xyz, seconds)
+        when a sweep is due. `poses`: odometry, looked up at the window's middle time."""
         self.window.append(xyz)
+        self.times.append(stamp)
         self.since_emit += 1
         if len(self.window) < self.window.maxlen or (self.emitted and self.since_emit < self.stride):
             return None
         self.since_emit = 0
         self.emitted += 1
-        return self.process(np.concatenate(self.window))
+        pose = None
+        if poses is not None:
+            base = poses.at(0.5 * (self.times[0] + self.times[-1]))
+            pose = None if base is None else base @ self.extrinsic  # lidar -> odom
+        return self.process(np.concatenate(self.window), pose)
 
     def depth_image(self, xyz: np.ndarray) -> torch.Tensor:
         xyz = xyz * self.zsign
@@ -95,26 +228,67 @@ class Real2SimRunner:
     def translate(self, depth: torch.Tensor) -> torch.Tensor:
         lu, cfg = self.lidar_utils, self.cfg
         cond = flow.encode(lu, depth, None, cfg.data.data_format, False)
-        noise = torch.randn(cond.shape, generator=self.generator, device=self.device)
+        if self.noise_mode == "fixed":
+            noise = self.fixed_noise
+        else:
+            noise = torch.randn(cond.shape, generator=self.generator, device=self.device)
         x = cond + cfg.flow.bridge_sigma * noise if cfg.flow.source == "bridge" else noise
 
-        def velocity(t, x):
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.bf16):
-                return self.model(t, x, cond=cond).float()
-
-        x = flow.euler_trajectory(velocity, x, num_steps=self.steps)[-1]
+        if self.cuda_graph:
+            if self.graph is None:
+                self.capture(x, cond)
+            self.static_x.copy_(x)
+            self.static_cond.copy_(cond)
+            self.graph.replay()
+            x = self.static_out.clone()
+        else:
+            x = self.integrate(x, cond)
         return flow.decode(lu, x, cfg.data.data_format, False)[0]
 
-    def process(self, xyz: np.ndarray):
+    @torch.no_grad()
+    def stabilise(self, raw: torch.Tensor, pose: np.ndarray | None) -> torch.Tensor:
+        """Filter / fuse `raw` against the previous sweep moved into this one by odometry."""
+        if self.temporal_mode == "none":
+            return raw
+        T = None
+        if pose is not None and self.prev_pose is not None:
+            Tg = temporal.grid_transform(self.prev_pose, pose)
+            if np.linalg.norm(Tg[:3, 3]) < self.max_jump_m:
+                T = torch.from_numpy(Tg).float().to(self.device)
+            else:
+                self.stats["jump_resets"] += 1
+        if T is None:
+            self.stats["unfiltered"] += 1
+            out = raw
+        else:
+            out = temporal.support_filter(raw, temporal.warp_depth(self.prev_raw, T, **self.depth_kw))
+            self.stats["returns_raw"] += int((raw > 0).sum())
+            self.stats["returns_kept"] += int((out > 0).sum())
+            if self.temporal_mode == "ema":
+                out = temporal.ema_fuse(out, temporal.warp_depth(self.prev_out, T, **self.depth_kw))
+            self.stats["filtered"] += 1
+        self.prev_out, self.prev_raw = out, raw
+        self.prev_pose = pose  # None resets: the next sweep has nothing to compare with
+        return out
+
+    def process(self, xyz: np.ndarray, pose: np.ndarray | None = None):
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         t = time.perf_counter()
         depth = self.depth_image(xyz)
-        out = self.translate(depth)
+        out = self.stabilise(self.translate(depth), pose)
         out_xyz = self.to_points(out)
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         return self.to_points(depth), out_xyz, time.perf_counter() - t
+
+
+def make_runner(args) -> Real2SimRunner:
+    return Real2SimRunner(args.ckpt, args.steps, args.device, args.bf16,
+                          args.messages_per_scan, args.stride, not args.no_flip_z,
+                          self_mask=args.self_mask, noise=args.noise,
+                          cuda_graph=not args.no_cuda_graph, temporal_mode=args.temporal,
+                          extrinsic=lidar_extrinsic(yaw_deg=args.lidar_yaw))
 
 
 # ------------------------------------------------------------------ PointCloud2
@@ -140,9 +314,7 @@ def run_bag(args):
     from rosbags.rosbag2 import Writer
     from rosbags.typesys import Stores, get_typestore
 
-    runner = Real2SimRunner(args.ckpt, args.steps, args.device, args.bf16,
-                            args.messages_per_scan, args.stride, not args.no_flip_z,
-                            self_mask=args.self_mask)
+    runner = make_runner(args)
     store = get_typestore(Stores.ROS2_HUMBLE)
     frame_id = args.frame_id
     latencies, fills = [], []
@@ -150,34 +322,58 @@ def run_bag(args):
     if out_bag.exists():
         raise SystemExit(f"{out_bag} exists; pick a new --out-bag")
     out_bag.parent.mkdir(parents=True, exist_ok=True)
-    with Writer(out_bag, version=8) as writer:
+    poses = None
+    with bag_io.open_reader([Path(args.bag)]) as reader, Writer(out_bag, version=8) as writer:
+        topics = {c.topic for c in reader.connections}
+        if args.topic not in topics:
+            raise SystemExit(f"topic {args.topic!r} not in bag. available: {sorted(topics)}")
+        if args.odom_topic in topics and args.temporal != "none":
+            poses = PoseBuffer()
+        elif args.temporal != "none":
+            print(f"no {args.odom_topic} in the bag: sweeps are published unfiltered")
+        conns = [c for c in reader.connections if c.topic in (args.topic, args.odom_topic)]
         conn_in = writer.add_connection("/real2sim/input", "sensor_msgs/msg/PointCloud2", typestore=store)
         conn_out = writer.add_connection("/real2sim/cloud", "sensor_msgs/msg/PointCloud2", typestore=store)
-        for i, (stamp, points) in enumerate(bag_io.iter_pointclouds([Path(args.bag)], args.topic)):
+        i = -1
+        # Receive (log) times for both streams, as the live node sees them.
+        for conn, logt, raw in reader.messages(connections=conns):
+            msg = reader.deserialize(raw, conn.msgtype)
+            if conn.topic == args.odom_topic:
+                if poses is not None:
+                    p, o = msg.pose.pose.position, msg.pose.pose.orientation
+                    poses.add(logt * 1e-9, (p.x, p.y, p.z), (o.x, o.y, o.z, o.w))
+                continue
+            i += 1
             if args.start_message is not None and i < args.start_message:
                 continue
-            xyz, _ = bag_io.as_xyzi(points)
-            result = runner.push(xyz)
+            xyz, _ = bag_io.as_xyzi(bag_io.decode_pointcloud(msg))
+            result = runner.push(xyz, logt * 1e-9, poses)
             if result is None:
                 continue
             in_xyz, out_xyz, sec = result
             if runner.emitted > args.warmup:
                 latencies.append(sec)
             fills.append((len(in_xyz), len(out_xyz)))
-            ns = int(stamp * 1e9)
-            for conn, pts in ((conn_in, in_xyz), (conn_out, out_xyz)):
-                msg = make_cloud(store.types, pts, frame_id, ns)
-                writer.write(conn, ns, store.serialize_cdr(msg, "sensor_msgs/msg/PointCloud2"))
+            ns = int(bag_io.stamp_seconds(msg.header) * 1e9)
+            for conn_w, pts in ((conn_in, in_xyz), (conn_out, out_xyz)):
+                cloud = make_cloud(store.types, pts, frame_id, ns)
+                writer.write(conn_w, ns, store.serialize_cdr(cloud, "sensor_msgs/msg/PointCloud2"))
             if args.limit and runner.emitted >= args.limit:
                 break
     lat = np.array(latencies) if latencies else np.zeros(1)
+    s = runner.stats
     report = {
         "ckpt": str(args.ckpt), "steps": args.steps, "bf16": args.bf16,
+        "noise": args.noise, "cuda_graph": runner.cuda_graph,
+        "temporal": args.temporal, "lidar_yaw": args.lidar_yaw,
         "sweeps": runner.emitted,
         "latency_ms": {"mean": 1e3 * lat.mean(), "p50": 1e3 * np.percentile(lat, 50),
                        "p95": 1e3 * np.percentile(lat, 95), "max": 1e3 * lat.max()},
         "points_in_mean": float(np.mean([f[0] for f in fills])),
         "points_out_mean": float(np.mean([f[1] for f in fills])),
+        # share of raw returns the warped previous sweep supports; a wrong extrinsic
+        # or bad odometry shows up here first
+        "temporal_stats": {**s, "support_kept": s["returns_kept"] / max(s["returns_raw"], 1)},
         "sweep_period_ms": 1e3 * args.stride * 0.065,  # utlidar message ~65 ms
         "out_bag": str(out_bag),
     }
@@ -187,14 +383,16 @@ def run_bag(args):
 
 def run_ros(args):
     import rclpy
+    from nav_msgs.msg import Odometry
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import PointCloud2, PointField
     from std_msgs.msg import Header
 
-    runner = Real2SimRunner(args.ckpt, args.steps, args.device, args.bf16,
-                            args.messages_per_scan, args.stride, not args.no_flip_z,
-                            self_mask=args.self_mask)
+    from bag_io import as_xyzi, decode_pointcloud
+
+    runner = make_runner(args)
+    poses = PoseBuffer() if args.temporal != "none" else None
 
     def to_msg(xyz, header):
         data = np.ascontiguousarray(xyz, dtype=np.float32)
@@ -210,20 +408,32 @@ def run_ros(args):
             self.pub_out = self.create_publisher(PointCloud2, "/real2sim/cloud", 2)
             self.pub_in = self.create_publisher(PointCloud2, "/real2sim/input", 2)
             self.create_subscription(PointCloud2, args.topic, self.callback, qos_profile_sensor_data)
+            if poses is not None:
+                self.create_subscription(Odometry, args.odom_topic, self.on_odom, 20)
+
+        def now(self) -> float:
+            # Receive time on this machine for both streams: the lidar header stamp is
+            # the robot's own clock, which odometry does not share.
+            return self.get_clock().now().nanoseconds * 1e-9
+
+        def on_odom(self, msg):
+            p, o = msg.pose.pose.position, msg.pose.pose.orientation
+            poses.add(self.now(), (p.x, p.y, p.z), (o.x, o.y, o.z, o.w))
 
         def callback(self, msg):
-            sys.path.insert(0, str(ROOT / "tools"))
-            from bag_io import as_xyzi, decode_pointcloud
-
             xyz, _ = as_xyzi(decode_pointcloud(msg))
-            result = runner.push(xyz)
+            result = runner.push(xyz, self.now(), poses)
             if result is None:
                 return
             in_xyz, out_xyz, sec = result
             self.pub_in.publish(to_msg(in_xyz, msg.header))
             self.pub_out.publish(to_msg(out_xyz, msg.header))
-            self.get_logger().info(f"real2sim {len(in_xyz)} -> {len(out_xyz)} pts in {1e3 * sec:.1f} ms",
-                                   throttle_duration_sec=2.0)
+            s = runner.stats
+            self.get_logger().info(
+                f"real2sim {len(in_xyz)} -> {len(out_xyz)} pts in {1e3 * sec:.1f} ms; "
+                f"filtered {s['filtered']}, unfiltered {s['unfiltered']}, "
+                f"support {s['returns_kept'] / max(s['returns_raw'], 1):.2f}",
+                throttle_duration_sec=2.0)
 
     rclpy.init()
     rclpy.spin(Real2SimNode())
@@ -236,12 +446,21 @@ def main(argv=None):
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--topic", default="/go2/raw_lidar")
+    p.add_argument("--odom-topic", default="/go2/odom")
     p.add_argument("--messages-per-scan", type=int, default=8)
     p.add_argument("--stride", type=int, default=2)
     p.add_argument("--no-flip-z", action="store_true")
     p.add_argument("--self-mask", type=Path, default=None,
                    help="tools/make_self_mask.py output: remove the robot's own body from the input")
     p.add_argument("--bf16", action="store_true")
+    p.add_argument("--noise", choices=("fixed", "fresh"), default="fixed",
+                   help="fixed: one noise draw for every sweep (steadier); fresh: a new draw per sweep")
+    p.add_argument("--no-cuda-graph", action="store_true",
+                   help="run the model eagerly instead of replaying a captured CUDA graph")
+    p.add_argument("--temporal", choices=("none", "filter", "ema"), default="ema",
+                   help="check each sweep against the previous one moved by odometry")
+    p.add_argument("--lidar-yaw", type=float, default=LIDAR_YAW_DEG,
+                   help="utlidar yaw about its own z relative to the URDF radar link (deg)")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--bag", type=Path, help="bag mode: input rosbag2")
     p.add_argument("--out-bag", type=Path, help="bag mode: output rosbag2 directory")
