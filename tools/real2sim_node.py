@@ -18,6 +18,15 @@ Two front ends share `Real2SimRunner`:
   and reports latency.
       python tools/real2sim_node.py bag --ckpt <cond .pth> \
           --bag r2flow/data/rosbags/go2_mocam_loop --out-bag logs/real2sim_replay
+
+Person detection (tools/train_seg.py --task human): --seg <model.pth> runs a RangeNet
+person segmenter and publishes the returns it calls person on /real2sim/person.
+  --seg-on input   on the projected L2 scan (a segmenter trained on sim L2 scans);
+                   --ckpt is then optional
+  --seg-on output  on the real->sim output (a segmenter trained on that model's output)
+      python tools/real2sim_node.py ros --seg logs/people/clean/seg_direct/model.pth --seg-on input
+      python tools/real2sim_node.py ros --ckpt <student .pth> --steps 1 \
+          --seg logs/people/clean/seg_r2sim/model.pth --seg-on output
 """
 
 from __future__ import annotations
@@ -38,6 +47,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import r2flow.utils.flow as flow  # noqa: E402
 from lidar_grid import CH_DEPTH, RayGrid, apply_self_mask, load_self_mask  # noqa: E402
+from r2flow.utils.artifacts import ray_directions  # noqa: E402
 from r2flow.utils.inference import setup_model  # noqa: E402
 
 # Ray grid per training dataset; must match r2flow.utils.lidar.SPHERICAL_RAY_ANGLES.
@@ -48,16 +58,47 @@ GRIDS = {
 }
 
 
+class PersonSegmenter:
+    """RangeNet person segmenter from tools/train_seg.py --task human."""
+
+    def __init__(self, path, device):
+        from eval_seg import load_model
+        from semantic_classes import TASKS
+        from train_seg import make_input
+
+        self.model, self.pre, a = load_model(Path(path), device)
+        assert a["task"] == "human", f"{path} is a {a['task']} segmenter, expected --task human"
+        self.person = TASKS["human"]["classes"].index("person")
+        self.make_input = make_input
+
+    @torch.no_grad()
+    def __call__(self, depth: torch.Tensor) -> torch.Tensor:
+        """(1, 1, H, W) metric depth -> (H, W) bool person mask over the returns."""
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=depth.is_cuda):
+            logits = self.model(self.make_input(depth, self.pre)).float()
+        return (logits.argmax(1)[0] == self.person) & (depth[0, 0] > 0)
+
+
 class Real2SimRunner:
     def __init__(self, ckpt, steps=4, device="cuda", bf16=True,
-                 messages_per_scan=8, stride=2, flip_z=True, seed=0, self_mask=None):
+                 messages_per_scan=8, stride=2, flip_z=True, seed=0, self_mask=None,
+                 seg=None, seg_on="output"):
         self.device = torch.device(device)
         # tools/make_self_mask.py: drop the robot's own body before projection.
         self.self_mask = load_self_mask(self_mask) if self_mask else None
-        self.model, self.lidar_utils, self.cfg = setup_model(ckpt, device=self.device)
-        assert self.model.cond_channels == 1, "expected a conditional model"
-        self.grid = GRIDS[self.cfg.data.dataset]
-        assert (self.grid.height, self.grid.width) == tuple(self.cfg.data.resolution)
+        self.model = None
+        if ckpt is not None:
+            self.model, self.lidar_utils, self.cfg = setup_model(ckpt, device=self.device)
+            assert self.model.cond_channels == 1, "expected a conditional model"
+            self.grid = GRIDS[self.cfg.data.dataset]
+            assert (self.grid.height, self.grid.width) == tuple(self.cfg.data.resolution)
+            self.min_depth, self.max_depth = self.cfg.data.min_depth, self.cfg.data.max_depth
+        else:
+            assert seg is not None and seg_on == "input", "without --ckpt only --seg-on input runs"
+            self.grid, self.min_depth, self.max_depth = GRIDS["go2w_pseudoreal"], 0.5, 30.0
+        self.seg = PersonSegmenter(seg, self.device) if seg else None
+        self.seg_on = seg_on
+        self.rays = ray_directions(self.grid.height, self.grid.width, device=self.device)
         self.steps, self.bf16, self.flip_z = steps, bf16, flip_z
         self.window = collections.deque(maxlen=messages_per_scan)
         self.stride = stride
@@ -80,15 +121,16 @@ class Real2SimRunner:
         xyz = xyz * self.zsign
         if self.self_mask is not None:
             xyz = apply_self_mask(self.grid, xyz, *self.self_mask)
-        image = self.grid.project(
-            xyz, np.zeros(len(xyz)), self.cfg.data.min_depth, self.cfg.data.max_depth
-        )
+        image = self.grid.project(xyz, np.zeros(len(xyz)), self.min_depth, self.max_depth)
         return torch.from_numpy(image[..., CH_DEPTH])[None, None].to(self.device)
 
-    def to_points(self, depth: torch.Tensor) -> np.ndarray:
-        xyz = self.lidar_utils.convert_metric_depth(depth, format="cartesian")[0]
-        keep = (depth[0, 0] > 0).flatten()
-        pts = xyz.flatten(1).T[keep].cpu().numpy().astype(np.float64)
+    def to_points(self, depth: torch.Tensor, mask: torch.Tensor | None = None) -> np.ndarray:
+        if self.model is not None:
+            xyz = self.lidar_utils.convert_metric_depth(depth, format="cartesian")[0]
+        else:
+            xyz = depth[0] * self.rays
+        keep = (depth[0, 0] > 0) if mask is None else mask
+        pts = xyz.flatten(1).T[keep.flatten()].cpu().numpy().astype(np.float64)
         return pts * self.zsign  # back to the sensor's own frame
 
     @torch.no_grad()
@@ -110,11 +152,15 @@ class Real2SimRunner:
             torch.cuda.synchronize()
         t = time.perf_counter()
         depth = self.depth_image(xyz)
-        out = self.translate(depth)
-        out_xyz = self.to_points(out)
+        out = self.translate(depth) if self.model is not None else None
+        person = None
+        if self.seg is not None:
+            seg_depth = depth if self.seg_on == "input" else out
+            person = self.to_points(seg_depth, self.seg(seg_depth))
+        out_xyz = self.to_points(out) if out is not None else None
         if self.device.type == "cuda":
             torch.cuda.synchronize()
-        return self.to_points(depth), out_xyz, time.perf_counter() - t
+        return self.to_points(depth), out_xyz, person, time.perf_counter() - t
 
 
 # ------------------------------------------------------------------ PointCloud2
@@ -135,14 +181,19 @@ def make_cloud(types, xyz: np.ndarray, frame_id: str, stamp_ns: int):
     )
 
 
+def make_runner(args):
+    seg_on = args.seg_on or ("output" if args.ckpt else "input")
+    return Real2SimRunner(args.ckpt, args.steps, args.device, args.bf16,
+                          args.messages_per_scan, args.stride, not args.no_flip_z,
+                          self_mask=args.self_mask, seg=args.seg, seg_on=seg_on)
+
+
 def run_bag(args):
     import bag_io
     from rosbags.rosbag2 import Writer
     from rosbags.typesys import Stores, get_typestore
 
-    runner = Real2SimRunner(args.ckpt, args.steps, args.device, args.bf16,
-                            args.messages_per_scan, args.stride, not args.no_flip_z,
-                            self_mask=args.self_mask)
+    runner = make_runner(args)
     store = get_typestore(Stores.ROS2_HUMBLE)
     frame_id = args.frame_id
     latencies, fills = [], []
@@ -153,6 +204,8 @@ def run_bag(args):
     with Writer(out_bag, version=8) as writer:
         conn_in = writer.add_connection("/real2sim/input", "sensor_msgs/msg/PointCloud2", typestore=store)
         conn_out = writer.add_connection("/real2sim/cloud", "sensor_msgs/msg/PointCloud2", typestore=store)
+        conn_person = writer.add_connection("/real2sim/person", "sensor_msgs/msg/PointCloud2", typestore=store)
+        persons = []
         for i, (stamp, points) in enumerate(bag_io.iter_pointclouds([Path(args.bag)], args.topic)):
             if args.start_message is not None and i < args.start_message:
                 continue
@@ -160,24 +213,31 @@ def run_bag(args):
             result = runner.push(xyz)
             if result is None:
                 continue
-            in_xyz, out_xyz, sec = result
+            in_xyz, out_xyz, person, sec = result
             if runner.emitted > args.warmup:
                 latencies.append(sec)
-            fills.append((len(in_xyz), len(out_xyz)))
+            fills.append((len(in_xyz), len(out_xyz) if out_xyz is not None else 0))
+            if person is not None:
+                persons.append(len(person))
             ns = int(stamp * 1e9)
-            for conn, pts in ((conn_in, in_xyz), (conn_out, out_xyz)):
+            for conn, pts in ((conn_in, in_xyz), (conn_out, out_xyz), (conn_person, person)):
+                if pts is None:
+                    continue
                 msg = make_cloud(store.types, pts, frame_id, ns)
                 writer.write(conn, ns, store.serialize_cdr(msg, "sensor_msgs/msg/PointCloud2"))
             if args.limit and runner.emitted >= args.limit:
                 break
     lat = np.array(latencies) if latencies else np.zeros(1)
     report = {
-        "ckpt": str(args.ckpt), "steps": args.steps, "bf16": args.bf16,
+        "ckpt": str(args.ckpt) if args.ckpt else None, "steps": args.steps, "bf16": args.bf16,
         "sweeps": runner.emitted,
         "latency_ms": {"mean": 1e3 * lat.mean(), "p50": 1e3 * np.percentile(lat, 50),
                        "p95": 1e3 * np.percentile(lat, 95), "max": 1e3 * lat.max()},
         "points_in_mean": float(np.mean([f[0] for f in fills])),
         "points_out_mean": float(np.mean([f[1] for f in fills])),
+        "seg": str(args.seg) if args.seg else None, "seg_on": args.seg_on,
+        "person_points_mean": float(np.mean(persons)) if persons else None,
+        "sweeps_with_person": float(np.mean(np.array(persons) > 0)) if persons else None,
         "sweep_period_ms": 1e3 * args.stride * 0.065,  # utlidar message ~65 ms
         "out_bag": str(out_bag),
     }
@@ -192,9 +252,7 @@ def run_ros(args):
     from sensor_msgs.msg import PointCloud2, PointField
     from std_msgs.msg import Header
 
-    runner = Real2SimRunner(args.ckpt, args.steps, args.device, args.bf16,
-                            args.messages_per_scan, args.stride, not args.no_flip_z,
-                            self_mask=args.self_mask)
+    runner = make_runner(args)
 
     def to_msg(xyz, header):
         data = np.ascontiguousarray(xyz, dtype=np.float32)
@@ -209,6 +267,7 @@ def run_ros(args):
             super().__init__("real2sim")
             self.pub_out = self.create_publisher(PointCloud2, "/real2sim/cloud", 2)
             self.pub_in = self.create_publisher(PointCloud2, "/real2sim/input", 2)
+            self.pub_person = self.create_publisher(PointCloud2, "/real2sim/person", 2)
             self.create_subscription(PointCloud2, args.topic, self.callback, qos_profile_sensor_data)
 
         def callback(self, msg):
@@ -219,11 +278,16 @@ def run_ros(args):
             result = runner.push(xyz)
             if result is None:
                 return
-            in_xyz, out_xyz, sec = result
+            in_xyz, out_xyz, person, sec = result
             self.pub_in.publish(to_msg(in_xyz, msg.header))
-            self.pub_out.publish(to_msg(out_xyz, msg.header))
-            self.get_logger().info(f"real2sim {len(in_xyz)} -> {len(out_xyz)} pts in {1e3 * sec:.1f} ms",
-                                   throttle_duration_sec=2.0)
+            if out_xyz is not None:
+                self.pub_out.publish(to_msg(out_xyz, msg.header))
+            if person is not None:
+                self.pub_person.publish(to_msg(person, msg.header))
+            n_out = len(out_xyz) if out_xyz is not None else 0
+            n_person = len(person) if person is not None else 0
+            self.get_logger().info(f"real2sim {len(in_xyz)} -> {n_out} pts, {n_person} person, "
+                                   f"{1e3 * sec:.1f} ms", throttle_duration_sec=2.0)
 
     rclpy.init()
     rclpy.spin(Real2SimNode())
@@ -233,7 +297,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("mode", choices=("ros", "bag"))
-    p.add_argument("--ckpt", type=Path, required=True)
+    p.add_argument("--ckpt", type=Path, default=None, help="real->sim model (optional with --seg-on input)")
+    p.add_argument("--seg", type=Path, default=None, help="person segmenter, tools/train_seg.py --task human")
+    p.add_argument("--seg-on", choices=("input", "output"), default=None,
+                   help="segment the projected L2 scan or the real->sim output (default: output if --ckpt)")
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--topic", default="/go2/raw_lidar")
     p.add_argument("--messages-per-scan", type=int, default=8)

@@ -6,7 +6,7 @@ tools/make_render_pairs.py --labels-for). The input is one or more of
 (each training sample draws one of them at random):
 
     dense         the clean dense-grid target, depth_sim (what the real->sim model aims for)
-    inj           the pseudo-real L2 scan, seg_inputs/inj (tools/make_seg_inputs.py)
+    inj*          the L2 scan, seg_inputs/inj* (tools/make_seg_inputs.py; inj_clean = no artifacts)
     r2sim_<name>  that scan translated by a real->sim model, seg_inputs/r2sim_<name>
     dropout       depth_sim with random raydrop (40-95% of returns removed); a robustness
                   baseline that needs no real->sim model
@@ -56,7 +56,7 @@ def load_input(pairs: Path, f: dict, kind: str) -> np.ndarray:
 
 def input_labels(depth: np.ndarray, gt_depth: np.ndarray, gt_labels: np.ndarray, kind: str) -> np.ndarray:
     lab = np.where(depth > 0, gt_labels, IGNORE).astype(np.int64)
-    if kind == "inj":
+    if kind.startswith("inj"):
         agree = np.abs(depth - gt_depth) <= 0.05 * gt_depth + 0.10
         lab[~agree] = IGNORE
     return lab
