@@ -11,6 +11,13 @@ numbers stripped (SM_HospitalBed_02d). Rules are tried in order; the first match
     4 furniture     beds, desks, shelves, cabinets, carts, toilets, machines
     5 small object  chairs, wheelchairs, bins, computers, boxes, wall-mounted fixtures
     6 other         anything that matches no rule
+    7 person        animated characters (lidargen --people); found by label_grid_scans.py
+                    from the logged character positions, not from object names
+
+Label files store these raw ids. Each segmentation task maps them onto its own
+classes through TASKS[task]["lut"]:
+    nav    the 7 classes above; person -> ignore
+    human  ignore / background / person
 """
 
 from __future__ import annotations
@@ -20,7 +27,8 @@ import re
 import numpy as np
 
 CLASSES = ["ignore", "floor", "wall", "door/window", "furniture", "small object", "other"]
-IGNORE, OTHER = 0, len(CLASSES) - 1
+IGNORE, OTHER, PERSON = 0, 6, 7
+RAW_CLASSES = CLASSES + ["person"]
 # RGB per class for figures and RViz.
 COLORS = np.array([
     [0, 0, 0],        # ignore
@@ -31,6 +39,15 @@ COLORS = np.array([
     [0, 200, 120],    # small object
     [180, 90, 200],   # other
 ], dtype=np.uint8)
+
+# Segmentation tasks: class names, colours, and a lookup from raw label id to task class.
+TASKS = {
+    "nav": dict(classes=CLASSES, colors=COLORS,
+                lut=np.array([0, 1, 2, 3, 4, 5, 6, IGNORE], np.uint8)),
+    "human": dict(classes=["ignore", "background", "person"],
+                  colors=np.array([[0, 0, 0], [150, 150, 150], [255, 40, 40]], np.uint8),
+                  lut=np.array([0, 1, 1, 1, 1, 1, 1, 2], np.uint8)),
+}
 
 RULES = [
     (1, r"Floor|^GroundPlane$"),

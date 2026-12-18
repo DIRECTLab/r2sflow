@@ -6,7 +6,7 @@ tools/make_render_pairs.py --labels-for). The input is one or more of
 (each training sample draws one of them at random):
 
     dense         the clean dense-grid target, depth_sim (what the real->sim model aims for)
-    inj           the pseudo-real L2 scan, seg_inputs/inj (tools/make_seg_inputs.py)
+    inj*          the L2 scan, seg_inputs/inj* (tools/make_seg_inputs.py; inj_clean = no artifacts)
     r2sim_<name>  that scan translated by a real->sim model, seg_inputs/r2sim_<name>
     dropout       depth_sim with random raydrop (40-95% of returns removed); a robustness
                   baseline that needs no real->sim model
@@ -15,6 +15,9 @@ Training labels follow the input's geometry: on dense / r2sim / dropout inputs e
 return gets the ground-truth label of its pixel. On the sparse injected input a
 return keeps the label only where it agrees with the ground-truth depth
 (5% + 10 cm); ghosts and floaters are ignored.
+
+Raw label ids (tools/semantic_classes.py) are mapped onto the classes of --task:
+nav (7 coarse classes, person -> ignore) or human (ignore / background / person).
 
     python tools/train_seg.py --pairs <pair dir> --inputs dense --out logs/seg/<run>/dense
 """
@@ -38,7 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from r2flow.metrics.models import rangenet as rn  # noqa: E402
 from r2flow.utils.artifacts import ray_directions  # noqa: E402
-from semantic_classes import CLASSES, IGNORE  # noqa: E402
+from semantic_classes import IGNORE, RAW_CLASSES, TASKS  # noqa: E402
 
 PRETRAINED = {21: "darknet21", 53: "darknet53-1024"}
 MIN_DEPTH, MAX_DEPTH = 0.5, 30.0
@@ -53,15 +56,16 @@ def load_input(pairs: Path, f: dict, kind: str) -> np.ndarray:
 
 def input_labels(depth: np.ndarray, gt_depth: np.ndarray, gt_labels: np.ndarray, kind: str) -> np.ndarray:
     lab = np.where(depth > 0, gt_labels, IGNORE).astype(np.int64)
-    if kind == "inj":
+    if kind.startswith("inj"):
         agree = np.abs(depth - gt_depth) <= 0.05 * gt_depth + 0.10
         lab[~agree] = IGNORE
     return lab
 
 
 class SegPairs(Dataset):
-    def __init__(self, pairs: Path, split: str, inputs: list[str], augment: bool):
+    def __init__(self, pairs: Path, split: str, inputs: list[str], augment: bool, task: str = "nav"):
         self.pairs, self.inputs, self.augment = pairs, inputs, augment
+        self.lut = TASKS[task]["lut"]
         self.frames = [f for f in json.loads((pairs / "frames.json").read_text()) if f["split"] == split]
 
     def __len__(self):
@@ -71,7 +75,7 @@ class SegPairs(Dataset):
         f = self.frames[i]
         rng = np.random.default_rng() if self.augment else np.random.default_rng(i)
         kind = self.inputs[rng.integers(len(self.inputs))]
-        gt_labels = np.load(self.pairs / "labels" / (Path(f["file_name"]).stem + ".npy"))
+        gt_labels = self.lut[np.load(self.pairs / "labels" / (Path(f["file_name"]).stem + ".npy"))]
         gt_depth = np.load(self.pairs / f["file_name"])["depth_sim"][0].astype(np.float32)
         depth = gt_depth.copy() if kind in ("dense", "dropout") else load_input(self.pairs, f, kind)
         if kind == "dropout":
@@ -93,17 +97,17 @@ def make_input(depth: torch.Tensor, preprocess) -> torch.Tensor:
     return preprocess(torch.cat([depth, xyz, remission], 1), mask=valid)
 
 
-def build_model(backbone: int, pretrained: bool, device):
+def build_model(backbone: int, pretrained: bool, device, num_classes: int):
     if pretrained:
         url = rn._get_rangenet_official_url(PRETRAINED[backbone])
         state, preprocess, cfg = rn._download_pretrained_weights(url)
-        model = rn.RangeNet(inputs=cfg["inputs"], num_classes=len(CLASSES), backbone=cfg["backbone"])
+        model = rn.RangeNet(inputs=cfg["inputs"], num_classes=num_classes, backbone=cfg["backbone"])
         state = {k: v for k, v in state.items() if not k.startswith("head.")}
         missing, unexpected = model.load_state_dict(state, strict=False)
         assert all(k.startswith("head.") for k in missing) and not unexpected, (missing, unexpected)
     else:
         inputs = {"range": True, "xyz": True, "remission": True, "mask": False}
-        model, preprocess = rn.RangeNet(inputs=inputs, num_classes=len(CLASSES), backbone=backbone), rn.PreProcess()
+        model, preprocess = rn.RangeNet(inputs=inputs, num_classes=num_classes, backbone=backbone), rn.PreProcess()
     return model.to(device), preprocess.to(device)
 
 
@@ -132,9 +136,13 @@ def lovasz_softmax(probs: torch.Tensor, labels: torch.Tensor, ignore: int) -> to
     return torch.stack(losses).mean() if losses else probs.sum() * 0
 
 
-def class_weights(pairs: Path) -> torch.Tensor:
+def class_weights(pairs: Path, task: str = "nav") -> torch.Tensor:
     share = json.loads((pairs / "labels" / "stats.json").read_text())["pixel_share"]
-    freq = torch.tensor([share[c] for c in CLASSES]).clamp(min=1e-4)
+    t = TASKS[task]
+    freq = torch.zeros(len(t["classes"]), dtype=torch.float64)
+    for raw, name in enumerate(RAW_CLASSES):
+        freq[int(t["lut"][raw])] += share.get(name, 0.0)
+    freq = freq.float().clamp(min=1e-4)
     w = 1 / freq.sqrt()
     w[IGNORE] = 0
     return w / w[1:].mean()
@@ -153,18 +161,21 @@ def main() -> None:
     p.add_argument("--lovasz", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--task", choices=sorted(TASKS), default="nav")
     args = p.parse_args()
+    classes = TASKS[args.task]["classes"]
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda")
     args.out.mkdir(parents=True, exist_ok=True)
-    model, preprocess = build_model(args.backbone, bool(args.pretrained), device)
-    data = SegPairs(args.pairs, "train", args.inputs, augment=True)
+    model, preprocess = build_model(args.backbone, bool(args.pretrained), device, len(classes))
+    data = SegPairs(args.pairs, "train", args.inputs, augment=True, task=args.task)
     loader = DataLoader(data, batch_size=args.batch_size, shuffle=True, num_workers=args.workers,
                         drop_last=True, persistent_workers=True,
                         worker_init_fn=lambda w: np.random.seed(args.seed * 1000 + w))
-    weights = class_weights(args.pairs).to(device)
+    weights = class_weights(args.pairs, args.task).to(device)
+    print(f"task {args.task}: classes {classes}, CE weights {[round(float(w), 2) for w in weights]}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     warmup = 1000
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -195,7 +206,7 @@ def main() -> None:
                 break
     torch.save({"model": model.state_dict(), "preprocess": preprocess.state_dict(),
                 "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
-                "classes": CLASSES}, args.out / "model.pth")
+                "classes": classes, "task": args.task}, args.out / "model.pth")
     (args.out / "train_log.json").write_text(json.dumps(log, indent=0))
     print(f"saved {args.out / 'model.pth'}", flush=True)
 

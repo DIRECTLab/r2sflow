@@ -19,7 +19,7 @@ cd "$(dirname "$0")/.."
 R2S=$(pwd)
 LIDARGEN=${LIDARGEN:-$(cd ../lidargen && pwd)}
 EPDIR=${EPDIR:-r2flow/data/rosbags/simulated_l2_replay}
-EXCLUDE=${EXCLUDE:-ryu,adrian,zac,jinkazama,kenmasters}
+EXCLUDE=${EXCLUDE:-ryu,adrian,zac,jinkazama,kenmasters,bowser,zengief}
 REPLAY_ARGS=${REPLAY_ARGS:-}
 CONVERT_ON=${CONVERT:-1}
 mkdir -p logs/l2sim
@@ -34,7 +34,8 @@ REPLAY=$(sbatch --parsable --job-name=l2-replay --partition=debug --exclude="$EX
     --wrap="eval \"\$(conda shell.bash hook)\"; conda activate lidargen; set -euo pipefail; \
 export OMNI_KIT_ACCEPT_EULA=YES ACCEPT_EULA=Y; nvidia-smi --query-gpu=name --format=csv,noheader || true; \
 EP=\$(sed -n \"\$((SLURM_ARRAY_TASK_ID + 1))p\" ${EPDIR}/episodes.txt); cd ${LIDARGEN}; \
-python -m lidargen.scripts.replay_poses_l2 --episode ${EPDIR}/\$EP --seed \$SLURM_ARRAY_TASK_ID ${REPLAY_ARGS}")
+python -m lidargen.scripts.replay_poses_l2 --episode ${EPDIR}/\$EP --seed \$SLURM_ARRAY_TASK_ID ${REPLAY_ARGS}; \
+test -s ${EPDIR}/\$EP/l2_scans.npz")
 
 if [ "$CONVERT_ON" = 0 ]; then
     echo "replay=${REPLAY}"

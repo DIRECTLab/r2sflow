@@ -551,7 +551,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
                     log["validation/nfe"] = ema.ema_model.nfe
                     log_images(x_1_, "sample", num_images)
 
-                if global_step % cfg.training.num_steps_checkpoint == 0:
+                if global_step % cfg.training.num_steps_checkpoint == 0 or global_step >= num_steps_training:
                     save_dir = Path(tracker.logging_dir) / "models"
                     save_dir.mkdir(exist_ok=True, parents=True)
                     torch.save(

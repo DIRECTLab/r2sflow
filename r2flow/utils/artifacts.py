@@ -68,6 +68,9 @@ class ArtifactConfig:
 #              noise is calibrated.
 #   l2_ghosts  l2_noise + floaters, mixed pixels, multipath and raydrop at hand-set rates,
 #              to train their removal explicitly (not calibrated: see above).
+#   l2_harsh   a shifted sensor for domain-gap tests, never used in training: twice the
+#              noise, a heavier tail, and 2-3x the raydrop, floaters, mixed pixels and
+#              multipath of l2_ghosts.
 PRESETS = {
     "none": ArtifactConfig(noise_abs=0.0, noise_rel=0.0),
     "l2_noise": ArtifactConfig(noise_abs=0.0077, noise_rel=0.0081, noise_tail_prob=0.176,
@@ -76,6 +79,10 @@ PRESETS = {
                                 noise_tail_sigma=0.193, drop_base=0.05, drop_range=0.2,
                                 floater_rate=0.02, floater_max_range=3.0, mixed_prob=0.3,
                                 multipath_prob=0.01, multipath_scale=(1.1, 1.6)),
+    "l2_harsh": ArtifactConfig(noise_abs=0.0154, noise_rel=0.0162, noise_tail_prob=0.3,
+                               noise_tail_sigma=0.3, drop_base=0.15, drop_range=0.4,
+                               floater_rate=0.05, floater_max_range=4.0, mixed_prob=0.6,
+                               multipath_prob=0.03, multipath_scale=(1.1, 1.8)),
 }
 
 

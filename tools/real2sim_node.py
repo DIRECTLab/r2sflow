@@ -27,6 +27,16 @@ Two front ends share `Real2SimRunner`:
   (/real2sim/semantic_sparse), so the two can be compared on the same scans. Both
   are x,y,z,rgb,label clouds coloured by tools/semantic_classes.COLORS.
 
+  Person detection (RangeNet from tools/train_seg.py --task human), the same way:
+  `--person-ckpt` on the translated sweep (/real2sim/person), `--sparse-person-ckpt`
+  on the raw input (/real2sim/person_sparse); points are grey (background) or red
+  (person). Without --ckpt only the input-side segmenters run, on the `--grid`
+  projection, and /real2sim/cloud is not published:
+      python tools/real2sim_node.py ros --sparse-person-ckpt logs/people/clean/seg_direct/model.pth
+
+  Grids: a student trained on a coarser grid (spherical-64x512, -32x1024, -32x512)
+  runs on that grid; every segmenter must have been trained on the same grid.
+
   Offline replay (no ROS install; rosbags + torch): reads a bag, runs the model
   on every sweep, writes a rosbag2 with the input and output clouds for RViz,
   and reports latency.
@@ -61,6 +71,15 @@ GRIDS = {
     "go2w_common_sim": RayGrid(64, 1024, h_up=0.0, h_down=-24.0),
     "go2w_l2_sim": RayGrid(64, 1024, h_up=0.0, h_down=-24.0),
 }
+# Depth range of the input-only path (no real->sim model), as tools/make_seg_inputs.py.
+SEG_MIN_DEPTH, SEG_MAX_DEPTH = 0.5, 30.0
+
+
+def grid_for(dataset: str, resolution) -> RayGrid:
+    """The dataset's ray grid at `resolution` (H, W): the resolution study's coarser
+    grids keep the elevation span and decimate rows/columns (make_render_pairs --decimate)."""
+    g = GRIDS[dataset]
+    return RayGrid(int(resolution[0]), int(resolution[1]), h_up=g.h_up, h_down=g.h_down)
 
 # base_link -> utlidar: the URDF radar_joint (xyz, rpy) and the yaw about the sensor's
 # own z that tools/calib_lidar_yaw.py measured from the floor (1.1 deg median error
@@ -172,17 +191,21 @@ class Segmenter:
     in fp16. The network (not the input normalisation, whose torchvision Normalize
     copies its mean from the CPU) is replayed as a CUDA graph."""
 
-    def __init__(self, ckpt: Path, device: torch.device, cuda_graph: bool = True):
+    def __init__(self, ckpt: Path, device: torch.device, cuda_graph: bool = True, on: str = "output",
+                 task: str | None = None):
         import_rangenet()
         from eval_seg import load_model
-        from semantic_classes import CLASSES, COLORS
+        from semantic_classes import TASKS
         from train_seg import make_input
 
-        self.model, self.pre, self.train_args = load_model(Path(ckpt), device)
+        self.path, self.on = Path(ckpt), on  # on: "output" (translated sweep) or "input" (raw scan)
+        self.model, self.pre, self.train_args = load_model(self.path, device)
+        self.task = self.train_args["task"]
+        assert task is None or self.task == task, f"{ckpt} is a {self.task!r} segmenter, expected {task!r}"
         self.model = self.model.to(memory_format=torch.channels_last)
-        self.make_input, self.classes = make_input, CLASSES
+        self.make_input, self.classes = make_input, TASKS[self.task]["classes"]
         # rgb packed as RViz reads it: 0x00RRGGBB in a float32 field
-        c = COLORS.astype(np.uint32)
+        c = TASKS[self.task]["colors"].astype(np.uint32)
         self.rgb = ((c[:, 0] << 16) | (c[:, 1] << 8) | c[:, 2]).view(np.float32)
         self.cuda_graph = cuda_graph and device.type == "cuda"
         self.graph = None
@@ -219,14 +242,27 @@ class Real2SimRunner:
     def __init__(self, ckpt, steps=4, device="cuda", bf16=True,
                  messages_per_scan=8, stride=2, flip_z=True, seed=0, self_mask=None,
                  noise="fixed", cuda_graph=True, temporal_mode="ema", extrinsic=None,
-                 max_jump_m=1.0, seg_ckpt=None, sparse_seg_ckpt=None):
+                 max_jump_m=1.0, seg_ckpt=None, sparse_seg_ckpt=None,
+                 person_ckpt=None, sparse_person_ckpt=None, grid=(64, 1024)):
         self.device = torch.device(device)
-        # tools/make_self_mask.py: drop the robot's own body before projection.
+        # tools/make_self_mask.py: drop the robot's own body before projection. The
+        # mask is per pixel of the grid it was made on (64 x 1024), and is applied on
+        # that grid to the points, so it works whatever grid the model runs on.
         self.self_mask = load_self_mask(self_mask) if self_mask else None
-        self.model, self.lidar_utils, self.cfg = setup_model(ckpt, device=self.device)
-        assert self.model.cond_channels == 1, "expected a conditional model"
-        self.grid = GRIDS[self.cfg.data.dataset]
-        assert (self.grid.height, self.grid.width) == tuple(self.cfg.data.resolution)
+        if self.self_mask is not None:
+            self.mask_grid = grid_for("go2w_pseudoreal", self.self_mask[0].shape)
+        self.model = self.cfg = None
+        if ckpt is not None:
+            self.model, self.lidar_utils, self.cfg = setup_model(ckpt, device=self.device)
+            assert self.model.cond_channels == 1, "expected a conditional model"
+            self.grid = grid_for(self.cfg.data.dataset, self.cfg.data.resolution)
+            self.min_depth, self.max_depth = self.cfg.data.min_depth, self.cfg.data.max_depth
+        else:
+            assert seg_ckpt is None and person_ckpt is None, "segmenting the output needs --ckpt"
+            self.grid = grid_for("go2w_pseudoreal", grid)
+            self.min_depth, self.max_depth = SEG_MIN_DEPTH, SEG_MAX_DEPTH
+        from r2flow.utils.artifacts import ray_directions
+        self.rays = ray_directions(self.grid.height, self.grid.width, device=self.device)
         self.steps, self.bf16, self.flip_z = steps, bf16, flip_z
         self.window = collections.deque(maxlen=messages_per_scan)
         self.times = collections.deque(maxlen=messages_per_scan)
@@ -239,7 +275,7 @@ class Real2SimRunner:
         # fresh draw (tools/eval_temporal.py).
         assert noise in ("fixed", "fresh"), noise
         self.noise_mode = noise
-        self.fixed_noise = torch.randn((1, 1, *self.cfg.data.resolution),
+        self.fixed_noise = torch.randn((1, 1, self.grid.height, self.grid.width),
                                        generator=self.generator, device=self.device)
         # On a Jetson the CPU, not the GPU, sets the pace at batch 1: launching the
         # kernels of one step takes longer than running them. A CUDA graph replays
@@ -252,16 +288,21 @@ class Real2SimRunner:
         self.temporal_mode = temporal_mode
         self.extrinsic = lidar_extrinsic() if extrinsic is None else extrinsic
         self.max_jump_m = max_jump_m
-        self.depth_kw = dict(min_depth=self.cfg.data.min_depth, max_depth=self.cfg.data.max_depth)
+        self.depth_kw = dict(min_depth=self.min_depth, max_depth=self.max_depth)
         self.prev_out = self.prev_raw = self.prev_pose = None
         self.stats = collections.Counter()
-        # Semantic segmenters (tools/train_seg.py), each optional:
-        #   "semantic"         on the translated, stabilised sweep (trained on real->sim outputs)
-        #   "semantic_sparse"  on the raw self-masked input (trained on the injected sparse scan)
+        # Segmenters (tools/train_seg.py), each optional, keyed by their topic name:
+        #   "semantic"/"person"                on the translated, stabilised sweep
+        #                                      (trained on real->sim outputs)
+        #   "semantic_sparse"/"person_sparse"  on the raw self-masked input
+        #                                      (trained on the sparse L2 scan)
         self.segmenters = {}
-        for key, path in (("semantic", seg_ckpt), ("semantic_sparse", sparse_seg_ckpt)):
+        for key, path, on, task in (("semantic", seg_ckpt, "output", "nav"),
+                                    ("semantic_sparse", sparse_seg_ckpt, "input", "nav"),
+                                    ("person", person_ckpt, "output", "human"),
+                                    ("person_sparse", sparse_person_ckpt, "input", "human")):
             if path:
-                self.segmenters[key] = Segmenter(path, self.device, self.cuda_graph)
+                self.segmenters[key] = Segmenter(path, self.device, self.cuda_graph, on, task)
 
     def integrate(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         """Euler from t=0 to 1 in `steps` steps, the same as flow.euler_trajectory."""
@@ -305,14 +346,15 @@ class Real2SimRunner:
     def depth_image(self, xyz: np.ndarray) -> torch.Tensor:
         xyz = xyz * self.zsign
         if self.self_mask is not None:
-            xyz = apply_self_mask(self.grid, xyz, *self.self_mask)
-        image = self.grid.project(
-            xyz, np.zeros(len(xyz)), self.cfg.data.min_depth, self.cfg.data.max_depth
-        )
+            xyz = apply_self_mask(self.mask_grid, xyz, *self.self_mask)
+        image = self.grid.project(xyz, np.zeros(len(xyz)), self.min_depth, self.max_depth)
         return torch.from_numpy(image[..., CH_DEPTH])[None, None].to(self.device)
 
     def to_points(self, depth: torch.Tensor) -> np.ndarray:
-        xyz = self.lidar_utils.convert_metric_depth(depth, format="cartesian")[0]
+        if self.model is not None:
+            xyz = self.lidar_utils.convert_metric_depth(depth, format="cartesian")[0]
+        else:
+            xyz = depth[0] * self.rays
         keep = (depth[0, 0] > 0).flatten()
         pts = xyz.flatten(1).T[keep].cpu().numpy().astype(np.float64)
         return pts * self.zsign  # back to the sensor's own frame
@@ -375,11 +417,13 @@ class Real2SimRunner:
             torch.cuda.synchronize()
         t = time.perf_counter()
         depth = self.depth_image(xyz)
-        out = self.stabilise(self.translate(depth), pose)
-        out_xyz = self.to_points(out)
+        out = out_xyz = None
+        if self.model is not None:
+            out = self.stabilise(self.translate(depth), pose)
+            out_xyz = self.to_points(out)
         labels, t_seg = {}, time.perf_counter()
         for key, seg in self.segmenters.items():
-            source = out if key == "semantic" else depth
+            source = out if seg.on == "output" else depth
             labels[key] = self.point_labels(seg(source), source)
         if self.device.type == "cuda":
             torch.cuda.synchronize()
@@ -393,7 +437,9 @@ def make_runner(args) -> Real2SimRunner:
                           self_mask=args.self_mask, noise=args.noise,
                           cuda_graph=not args.no_cuda_graph, temporal_mode=args.temporal,
                           extrinsic=lidar_extrinsic(yaw_deg=args.lidar_yaw),
-                          seg_ckpt=args.seg_ckpt, sparse_seg_ckpt=args.sparse_seg_ckpt)
+                          seg_ckpt=args.seg_ckpt, sparse_seg_ckpt=args.sparse_seg_ckpt,
+                          person_ckpt=args.person_ckpt, sparse_person_ckpt=args.sparse_person_ckpt,
+                          grid=args.grid)
 
 
 # ------------------------------------------------------------------ PointCloud2
@@ -436,7 +482,7 @@ def seg_clouds(runner: Real2SimRunner, sweep: Sweep) -> dict:
     """topic -> packed labelled points, for every segmenter that ran on this sweep."""
     out = {}
     for key, labels in sweep.labels.items():
-        xyz = sweep.out_xyz if key == "semantic" else sweep.in_xyz
+        xyz = sweep.out_xyz if runner.segmenters[key].on == "output" else sweep.in_xyz
         out[f"/real2sim/{key}"] = pack_points(xyz, labels, runner.segmenters[key].rgb)
     return out
 
@@ -446,8 +492,11 @@ def class_shares(runner: Real2SimRunner, sweep: Sweep) -> str:
     for key, labels in sweep.labels.items():
         classes = runner.segmenters[key].classes
         share = np.bincount(labels, minlength=len(classes)) / max(len(labels), 1)
-        top = sorted(((s, c) for c, s in zip(classes, share) if s >= 0.05), reverse=True)
-        parts.append(f"{key}: " + " ".join(f"{c} {s:.0%}" for s, c in top))
+        top = sorted(((s, c) for c, s in zip(classes, share) if s >= 0.05 and c != "person"), reverse=True)
+        text = " ".join(f"{c} {s:.0%}" for s, c in top)
+        if "person" in classes:  # rare, so always shown, as a point count
+            text = f"person {int(np.sum(labels == classes.index('person')))} pts"
+        parts.append(f"{key}: {text}")
     return "; ".join(parts)
 
 
@@ -474,7 +523,8 @@ def run_bag(args):
         elif args.temporal != "none":
             print(f"no {args.odom_topic} in the bag: sweeps are published unfiltered")
         conns = [c for c in reader.connections if c.topic in (args.topic, args.odom_topic)]
-        out_topics = ["/real2sim/input", "/real2sim/cloud"] + [f"/real2sim/{k}" for k in runner.segmenters]
+        out_topics = ["/real2sim/input"] + (["/real2sim/cloud"] if runner.model is not None else []) \
+            + [f"/real2sim/{k}" for k in runner.segmenters]
         out_conns = {t: writer.add_connection(t, "sensor_msgs/msg/PointCloud2", typestore=store) for t in out_topics}
         seg_times, shares = [], {k: [] for k in runner.segmenters}
         i = -1
@@ -496,12 +546,13 @@ def run_bag(args):
             if runner.emitted > args.warmup:
                 latencies.append(sweep.seconds)
                 seg_times.append(sweep.seg_seconds)
-            fills.append((len(sweep.in_xyz), len(sweep.out_xyz)))
+            fills.append((len(sweep.in_xyz), 0 if sweep.out_xyz is None else len(sweep.out_xyz)))
             for key, labels in sweep.labels.items():
                 shares[key].append(np.bincount(labels, minlength=len(runner.segmenters[key].classes)))
             ns = int(bag_io.stamp_seconds(msg.header) * 1e9)
-            clouds = {"/real2sim/input": pack_points(sweep.in_xyz), "/real2sim/cloud": pack_points(sweep.out_xyz),
-                      **seg_clouds(runner, sweep)}
+            clouds = {"/real2sim/input": pack_points(sweep.in_xyz), **seg_clouds(runner, sweep)}
+            if sweep.out_xyz is not None:
+                clouds["/real2sim/cloud"] = pack_points(sweep.out_xyz)
             for topic, data in clouds.items():
                 cloud = make_cloud(store.types, data, frame_id, ns)
                 writer.write(out_conns[topic], ns, store.serialize_cdr(cloud, "sensor_msgs/msg/PointCloud2"))
@@ -521,8 +572,8 @@ def run_bag(args):
         # share of raw returns the warped previous sweep supports; a wrong extrinsic
         # or bad odometry shows up here first
         "temporal_stats": {**s, "support_kept": s["returns_kept"] / max(s["returns_raw"], 1)},
-        "seg_ckpts": {k: str(getattr(args, "seg_ckpt" if k == "semantic" else "sparse_seg_ckpt"))
-                      for k in runner.segmenters},
+        "grid": [runner.grid.height, runner.grid.width],
+        "seg_ckpts": {k: str(seg.path) for k, seg in runner.segmenters.items()},
         "seg_latency_ms": ({"p50": 1e3 * np.percentile(seg_times, 50), "p95": 1e3 * np.percentile(seg_times, 95)}
                            if seg_times and runner.segmenters else None),
         # share of all labelled points per class, over the whole replay
@@ -560,7 +611,8 @@ def run_ros(args):
     class Real2SimNode(Node):
         def __init__(self):
             super().__init__("real2sim")
-            topics = ["/real2sim/input", "/real2sim/cloud"] + [f"/real2sim/{k}" for k in runner.segmenters]
+            topics = ["/real2sim/input"] + (["/real2sim/cloud"] if runner.model is not None else []) \
+                + [f"/real2sim/{k}" for k in runner.segmenters]
             self.pubs = {t: self.create_publisher(PointCloud2, t, 2) for t in topics}
             self.create_subscription(PointCloud2, args.topic, self.callback, qos_profile_sensor_data)
             if poses is not None:
@@ -580,15 +632,16 @@ def run_ros(args):
             sweep = runner.push(xyz, self.now(), poses)
             if sweep is None:
                 return
-            clouds = {"/real2sim/input": pack_points(sweep.in_xyz), "/real2sim/cloud": pack_points(sweep.out_xyz),
-                      **seg_clouds(runner, sweep)}
+            clouds = {"/real2sim/input": pack_points(sweep.in_xyz), **seg_clouds(runner, sweep)}
+            if sweep.out_xyz is not None:
+                clouds["/real2sim/cloud"] = pack_points(sweep.out_xyz)
             for topic, data in clouds.items():
                 self.pubs[topic].publish(to_msg(data, msg.header))
             s = runner.stats
             seg = (f"; seg {1e3 * sweep.seg_seconds:.0f} ms ({class_shares(runner, sweep)})"
                    if sweep.labels else "")
             self.get_logger().info(
-                f"real2sim {len(sweep.in_xyz)} -> {len(sweep.out_xyz)} pts in {1e3 * sweep.seconds:.1f} ms; "
+                f"real2sim {len(sweep.in_xyz)} -> {0 if sweep.out_xyz is None else len(sweep.out_xyz)} pts in {1e3 * sweep.seconds:.1f} ms; "
                 f"filtered {s['filtered']}, unfiltered {s['unfiltered']}, "
                 f"support {s['returns_kept'] / max(s['returns_raw'], 1):.2f}{seg}",
                 throttle_duration_sec=2.0)
@@ -601,7 +654,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("mode", choices=("ros", "bag"))
-    p.add_argument("--ckpt", type=Path, required=True)
+    p.add_argument("--ckpt", type=Path, default=None,
+                   help="real->sim model; optional when only input-side segmenters run")
+    p.add_argument("--grid", type=lambda s: tuple(int(v) for v in s.split("x")), default=(64, 1024),
+                   help="HxW projection grid without --ckpt (with --ckpt the model's own grid)")
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--topic", default="/go2/raw_lidar")
     p.add_argument("--odom-topic", default="/go2/odom")
@@ -625,6 +681,12 @@ def main(argv=None):
     p.add_argument("--sparse-seg-ckpt", type=Path, default=None,
                    help="tools/train_seg.py model trained on sparse scans: segments the raw input, "
                         "published as /real2sim/semantic_sparse")
+    p.add_argument("--person-ckpt", type=Path, default=None,
+                   help="tools/train_seg.py --task human model trained on real->sim outputs: "
+                        "segments the translated sweep, published as /real2sim/person")
+    p.add_argument("--sparse-person-ckpt", type=Path, default=None,
+                   help="tools/train_seg.py --task human model trained on the L2 scan: segments "
+                        "the raw input, published as /real2sim/person_sparse")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--bag", type=Path, help="bag mode: input rosbag2")
     p.add_argument("--out-bag", type=Path, help="bag mode: output rosbag2 directory")
