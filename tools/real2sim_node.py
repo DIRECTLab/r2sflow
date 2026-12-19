@@ -137,8 +137,8 @@ class Real2SimRunner:
     def translate(self, depth: torch.Tensor) -> torch.Tensor:
         lu, cfg = self.lidar_utils, self.cfg
         cond = flow.encode(lu, depth, None, cfg.data.data_format, False)
-        noise = torch.randn(cond.shape, generator=self.generator, device=self.device)
-        x = cond + cfg.flow.bridge_sigma * noise if cfg.flow.source == "bridge" else noise
+        noise = torch.randn((cond.shape[0], 1, *cond.shape[2:]), generator=self.generator, device=self.device)
+        x = cond[:, :1] + cfg.flow.bridge_sigma * noise if cfg.flow.source == "bridge" else noise
 
         def velocity(t, x):
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.bf16):

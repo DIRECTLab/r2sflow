@@ -66,8 +66,8 @@ def main(argv=None) -> None:
         if acfg is not None:
             cond_depth, _ = artifacts.inject(cond_depth, acfg, g)
         cond = flow.encode(lidar_utils, cond_depth, None, cfg.data.data_format, False)
-        noise = torch.randn(cond.shape, generator=g, device=device)
-        x0 = cond + cfg.flow.bridge_sigma * noise if cfg.flow.source == "bridge" else noise
+        noise = torch.randn((cond.shape[0], 1, *cond.shape[2:]), generator=g, device=device)
+        x0 = cond[:, :1] + cfg.flow.bridge_sigma * noise if cfg.flow.source == "bridge" else noise
 
         def velocity(t, x):
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.bf16):

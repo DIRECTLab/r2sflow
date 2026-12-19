@@ -92,9 +92,9 @@ def main(argv=None) -> None:
                 noisy.append(artifacts.inject(cond_depth[k:k + 1], acfg, g)[0])
             cond_depth = torch.cat(noisy)
         cond = flow.encode(lidar_utils, cond_depth, None, cfg.data.data_format, False)
-        x0 = restore_x_0(seeds, cond.shape[1:], device)
+        x0 = restore_x_0(seeds, (1, *cond.shape[2:]), device)
         if cfg.flow.source == "bridge":
-            x0 = cond + cfg.flow.bridge_sigma * x0
+            x0 = cond[:, :1] + cfg.flow.bridge_sigma * x0
 
         def velocity(t, x):
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.bf16):

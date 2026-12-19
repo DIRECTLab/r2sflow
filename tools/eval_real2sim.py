@@ -54,8 +54,8 @@ def load_hf(name: str, split: str, num_workers: int):
 def translate(model, lidar_utils, cfg, depth_in, steps: int, generator, bf16: bool):
     """Real (or pseudo-real) metric depth -> predicted sim metric depth."""
     cond = flow.encode(lidar_utils, depth_in, None, cfg.data.data_format, False)
-    noise = torch.randn(cond.shape, generator=generator, device=cond.device)
-    x0 = cond + cfg.flow.bridge_sigma * noise if cfg.flow.source == "bridge" else noise
+    noise = torch.randn((cond.shape[0], 1, *cond.shape[2:]), generator=generator, device=cond.device)
+    x0 = cond[:, :1] + cfg.flow.bridge_sigma * noise if cfg.flow.source == "bridge" else noise
 
     def velocity(t, x):
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):

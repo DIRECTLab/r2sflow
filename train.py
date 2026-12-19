@@ -269,7 +269,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
         dataset = r2flow.utils.training.IndexedSamples(
             sample_dir=cfg.finetuning.sample_dir,
         )
-    elif cfg.data.dataset == "go2w_pseudoreal":
+    elif cfg.data.dataset in ("go2w_pseudoreal", "ghostfwl"):
         assert is_conditional, "go2w_pseudoreal pairs train a conditional model"
         assert cfg.data.data_dir is not None, "--data_dir <pair dir> is required"
         if cfg.training.temporal:
@@ -457,7 +457,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
                     # Same coupling the teacher integrated (tools/make_reflow_data.py).
                     cond = preprocess(batch[1], depth_key="cond_depth")
                     if cfg.flow.source == "bridge":
-                        x_0 = cond + cfg.flow.bridge_sigma * x_0
+                        x_0 = cond[:, :1] + cfg.flow.bridge_sigma * x_0
             else:
                 x_1 = preprocess(batch)
                 if is_conditional:
@@ -483,7 +483,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
                     else:
                         x_1, cond = r2flow.utils.training.augment_azimuth(x_1, cond)
                 if is_conditional and cfg.flow.source == "bridge":
-                    x_0 = cond + cfg.flow.bridge_sigma * torch.randn_like(cond)
+                    x_0 = cond[:, :1] + cfg.flow.bridge_sigma * torch.randn_like(cond[:, :1])
                 else:
                     x_0 = torch.randn_like(x_1)
 
@@ -542,7 +542,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
                         val_cond = cond[:n_val].detach().clone()
                         log_images(val_cond[:, :1], "condition", num_images)  # input channel only
                         if cfg.flow.source == "bridge":
-                            ode_kwargs["y0"] = val_cond + cfg.flow.bridge_sigma * torch.randn_like(val_cond)
+                            ode_kwargs["y0"] = val_cond[:, :1] + cfg.flow.bridge_sigma * torch.randn_like(val_cond[:, :1])
 
                 if global_step % cfg.training.num_steps_logging == 0:
                     ema.ema_model.nfe = 0

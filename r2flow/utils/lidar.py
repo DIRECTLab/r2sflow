@@ -81,6 +81,12 @@ def get_go2w_common_linear_ray_angles(
     return get_linear_ray_angles(H, W, h_up=0.0, h_down=-24.0, device=device)
 
 
+def get_ghostfwl_ray_angles(H: int = 512, W: int = 416, device: torch.device = "cpu"):
+    """Ghost-FWL full-waveform lidar (SPD mode 15): 512 rows x 0.05 deg, 400 columns x
+    0.1 deg, padded to 416 columns (tools/ghost_pairs.py fwl_angles)."""
+    return get_linear_ray_angles(H, W, h_up=12.8, h_down=-12.8, w_left=20.8, w_right=-20.8, device=device)
+
+
 # Spherical projection geometry per dataset, keyed by `cfg.data.dataset`.
 SPHERICAL_RAY_ANGLES = {
     "kitti_raw": get_hdl64e_linear_ray_angles,
@@ -92,6 +98,7 @@ SPHERICAL_RAY_ANGLES = {
     "go2_common_real": get_go2w_common_linear_ray_angles,
     "go2w_l2_sim": get_go2w_common_linear_ray_angles,
     "go2w_pseudoreal": get_go2w_common_linear_ray_angles,
+    "ghostfwl": get_ghostfwl_ray_angles,
 }
 
 

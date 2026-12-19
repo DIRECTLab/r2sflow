@@ -282,7 +282,10 @@ def load_pretrained_weights(
     channels (a conditional model's `cond_channels`) are zero-initialised. The `coords` buffer is
     skipped since the caller sets the target sensor's ray angles. A learnable
     positional table at another token resolution is resized bilinearly (resolution
-    study: a 64 x 1024 model initialises a 32 x 512 one). Any other mismatch raises
+    study: a 64 x 1024 model initialises a 32 x 512 one). A model with another patch
+    size gets the tokenizer kernel resized (nearest, scaled by the patch-area ratio so a
+    flat image gives the same response) and the detokenizer's per-sub-pixel rows
+    resampled (ghost study: patch 1x4 -> 4x4 at 512 x 416). Any other mismatch raises
     instead of silently loading a partial model.
     """
     from .option import DefaultConfig
@@ -305,7 +308,19 @@ def load_pretrained_weights(
             f"unexpected {sorted(set(src) - set(dst))}"
         )
 
-    num_patch = model.patch_size[0] * model.patch_size[1]
+    dst_patch = tuple(model.patch_size)
+    src_patch = tuple(src["tokenizer.0.weight"].shape[2:])  # the kernel is the patch
+    num_patch = src_patch[0] * src_patch[1]
+    F_ = torch.nn.functional
+
+    def resample_rows(v):  # (P1 * P2 * C, ...) laid out (P1 P2 C) -> destination patch
+        if src_patch == dst_patch:
+            return v
+        rest = v.shape[1:]
+        v = v.reshape(src_patch[0], src_patch[1], -1).permute(2, 0, 1)[None].float()
+        v = F_.interpolate(v, size=dst_patch, mode="nearest")[0].permute(1, 2, 0)
+        return v.reshape(-1, *rest)
+
     sliced = []
     for key, value in src.items():
         if value.shape == dst[key].shape:
@@ -321,6 +336,9 @@ def load_pretrained_weights(
                 # Conditioning channels (model.cond_channels) start at zero, so the
                 # conditional model is initially exactly the pretrained one.
                 value = torch.cat([value, value.new_zeros(value.shape[0], extra, *value.shape[2:])], dim=1)
+            if tuple(value.shape[2:]) != dst_patch:
+                area = value.shape[2] * value.shape[3] / (dst_patch[0] * dst_patch[1])
+                value = (F_.interpolate(value.float(), size=dst_patch, mode="nearest") * area).to(value.dtype)
         elif value.ndim == 4 and key.endswith("embedding") and value.shape[0] == 1 \
                 and value.shape[-1] == dst[key].shape[-1]:
             # Learnable positional table (1, h, w, D) over tokens: a model at another
@@ -330,7 +348,10 @@ def load_pretrained_weights(
                 mode="bilinear", align_corners=False).permute(0, 2, 3, 1).to(value.dtype)
         elif key == "detokenizer.1.weight":  # (P1 * P2 * C, D), laid out (P1 P2 C)
             value = value.view(num_patch, -1, value.shape[-1])[:, channel_index]
-            value = value.reshape(-1, value.shape[-1])
+            value = resample_rows(value.reshape(-1, value.shape[-1])).to(src[key].dtype)
+        elif key == "detokenizer.1.bias":  # (P1 * P2 * C,)
+            value = value.view(num_patch, -1)[:, channel_index].reshape(-1)
+            value = resample_rows(value[:, None])[:, 0].to(src[key].dtype)
         if value.shape != dst[key].shape:
             raise ValueError(
                 f"{key}: checkpoint {tuple(src[key].shape)} vs model {tuple(dst[key].shape)}"

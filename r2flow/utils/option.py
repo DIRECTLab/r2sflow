@@ -92,6 +92,8 @@ class DataConfig:
         "go2_common_real",
         "go2w_l2_sim",
         "go2w_pseudoreal",  # paired (pseudo-real, sim) scans, see tools/make_pseudoreal.py
+        # ghost removal pairs (raw multi-return -> ghost-free), tools/ghost_pairs.py
+        "ghostfwl",
     ] = "kitti_360"
     # Override the builder's data_dir (go2w_pseudoreal: the pair directory).
     data_dir: str | None = None
@@ -112,6 +114,7 @@ class DataConfig:
         # coarser common grids for the on-robot resolution study (tools/make_render_pairs.py --decimate)
         "spherical-32x1024",
         "spherical-32x512",
+        "spherical-512x416",
     ] = "spherical-1024"
     resolution: Tuple[int, int] = (64, 1024)
     min_depth: float = 1.45

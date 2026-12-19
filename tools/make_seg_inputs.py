@@ -92,9 +92,9 @@ def main() -> None:
         cond_depth = torch.stack([torch.from_numpy(injected(args.pairs, f, acfg, device, args.inj_name))[None]
                                   for f in batch]).to(device)
         cond = flow.encode(lidar_utils, cond_depth, None, cfg.data.data_format, False)
-        noise = torch.stack([torch.randn(cond.shape[1:], generator=torch.Generator(device=device).manual_seed(
+        noise = torch.stack([torch.randn((1, *cond.shape[2:]), generator=torch.Generator(device=device).manual_seed(
             NOISE_SEED + f["sim_sample_id"]), device=device) for f in batch])
-        x0 = cond + cfg.flow.bridge_sigma * noise if cfg.flow.source == "bridge" else noise
+        x0 = cond[:, :1] + cfg.flow.bridge_sigma * noise if cfg.flow.source == "bridge" else noise
 
         def velocity(t, x):
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.bf16):
