@@ -297,7 +297,10 @@ def load_pretrained_weights(
             _RELEASE_URL.format(source), map_location="cpu"
         )
     if cfg is not None:
-        show_diff(DefaultConfig(**ckpt["cfg"]), cfg)
+        try:  # informational only; an older release config may not validate any more
+            show_diff(DefaultConfig(**ckpt["cfg"]), cfg)
+        except Exception as e:
+            print(f"(config diff skipped: {type(e).__name__})")
 
     src = dict(ckpt["weights"])
     src.pop("coords", None)

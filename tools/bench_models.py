@@ -27,14 +27,15 @@ from r2flow.utils.inference import setup_model  # noqa: E402
 
 def timed(model, batch, device, iters):
     x = torch.randn(batch, 1, *model.resolution, device=device)
+    cond = torch.randn(batch, max(getattr(model, "cond_channels", 1), 1), *model.resolution, device=device)
     t = torch.zeros(batch, device=device)
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         for _ in range(3):
-            model(t, x, cond=x)
+            model(t, x, cond=cond)
         torch.cuda.synchronize()
         start = time.perf_counter()
         for _ in range(iters):
-            model(t, x, cond=x)
+            model(t, x, cond=cond)
         torch.cuda.synchronize()
     return (time.perf_counter() - start) / iters * 1000 / batch
 
