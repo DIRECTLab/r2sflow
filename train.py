@@ -269,7 +269,7 @@ def main(cfg: r2flow.utils.option.DefaultConfig):
         dataset = r2flow.utils.training.IndexedSamples(
             sample_dir=cfg.finetuning.sample_dir,
         )
-    elif cfg.data.dataset in ("go2w_pseudoreal", "ghostfwl"):
+    elif cfg.data.dataset in ("go2w_pseudoreal", "ghostfwl", "3dref_ouster", "3dref_hesai"):
         assert is_conditional, "go2w_pseudoreal pairs train a conditional model"
         assert cfg.data.data_dir is not None, "--data_dir <pair dir> is required"
         if cfg.training.temporal:

@@ -325,9 +325,10 @@ def load_pretrained_weights(
         return v.reshape(-1, *rest)
 
     sliced = []
+    patch_keys = ("tokenizer.0.weight", "detokenizer.1.weight", "detokenizer.1.bias")
     for key, value in src.items():
-        if value.shape == dst[key].shape:
-            continue
+        if value.shape == dst[key].shape and not (src_patch != dst_patch and key in patch_keys):
+            continue  # (a patch change can leave a layer's shape equal but its layout not)
         if key == "tokenizer.0.weight":  # (D, C, P1, P2): image channels, then cond channels
             src_cond = int(ckpt["cfg"].get("model", {}).get("cond_channels", 0) or 0)
             src_image = value.shape[1] - src_cond

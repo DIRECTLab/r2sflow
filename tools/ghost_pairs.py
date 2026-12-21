@@ -6,7 +6,8 @@ its class and strength. From those:
 
     r1, r2   the strongest and second-strongest return (metric range, 0 = none)
     clean    the strongest return that is not a ghost (0 = none): the target
-    lab1/2   class of r1 / r2: 0 none, 1 real surface, 2 glass/mirror, 3 ghost
+    lab1/2   class of r1 / r2: 0 none, 1 real surface, 2 glass/mirror, 3 ghost,
+             4 unknown (unlabelled: kept in input and target, left out of all scores)
 
 Written per frame:
     <out>/meta/<stem>.npz              r1, r2, clean, lab1, lab2 (+ s1, s2 strengths)
@@ -45,7 +46,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 FWL_CODE = ROOT / "r2flow/data/ghost/Ghost-FWL-code"
-NONE, REAL, GLASS, GHOST = 0, 1, 2, 3
+NONE, REAL, GLASS, GHOST, UNKNOWN = 0, 1, 2, 3, 4  # UNKNOWN: a return without a label
 
 # ------------------------------------------------------------------ Ghost-FWL geometry
 FWL_W, FWL_H, FWL_BINS = 400, 512, 700
@@ -130,8 +131,10 @@ def classifier_labels(m: dict) -> dict[str, np.ndarray]:
     """strong (TASKS ghost): 0 no return, 1 keep r1, 2 r1 is a ghost.
     dual (TASKS ghost2): 0 no return, 1 keep r1, 2 r1 ghost -> keep r2, 3 r1 ghost, nothing real behind."""
     l1, l2 = m["lab1"], m["lab2"]
-    strong = np.where(l1 == NONE, 0, np.where(l1 == GHOST, 2, 1)).astype(np.uint8)
-    dual = np.where(l1 == NONE, 0, np.where(l1 != GHOST, 1, np.where((l2 != NONE) & (l2 != GHOST), 2, 3)))
+    unlabelled = (l1 == NONE) | (l1 == UNKNOWN)
+    strong = np.where(unlabelled, 0, np.where(l1 == GHOST, 2, 1)).astype(np.uint8)
+    real2 = (l2 == REAL) | (l2 == GLASS)
+    dual = np.where(unlabelled, 0, np.where(l1 != GHOST, 1, np.where(real2, 2, np.where(l2 == UNKNOWN, 0, 3))))
     return {"strong": strong, "dual": dual.astype(np.uint8)}
 
 
@@ -201,6 +204,58 @@ def run_ghostfwl(args):
     print(f"shard {args.shard}: {len(frames)} frames, {skipped} skipped")
 
 
+# ------------------------------------------------------------------ 3DRef
+# Raycast-labelled clouds (raw/seq<N>/raycast/pointcloud.zip: <sensor>/<stamp>.ply, ASCII,
+# sensor frame; x y z nx ny nz intensity ring return label). Labels: 0 unlabelled (outside
+# the mesh), 1 normal, 2 glass, 3 mirror, 4 other reflective, 5 reflection (virtual
+# points = ghosts), 6 obstacle behind glass.
+REF_SENSORS = {"ouster": (128, 1024, False), "hesai": (64, 600, True)}  # H, W, rings bottom-up
+REF_CLASS = np.array([UNKNOWN, REAL, GLASS, GLASS, GLASS, GHOST, REAL])
+REF_TEST_SHARE, REF_GAP_S = 0.2, 5.0
+
+
+def ref_frame(data: bytes, sensor: str) -> dict:
+    import pandas as pd
+
+    H, W, bottom_up = REF_SENSORS[sensor]
+    a = pd.read_csv(io.BytesIO(data), sep=" ", skiprows=14, header=None).values
+    x, y, z, inten, ring, lab = a[:, 0], a[:, 1], a[:, 2], a[:, 6], a[:, 7].astype(int), a[:, 9].astype(int)
+    rng = np.sqrt(x * x + y * y + z * z)
+    row = (H - 1 - ring) if bottom_up else ring
+    az = np.degrees(np.arctan2(y, x))
+    col = np.floor((180.0 - az) / 360.0 * W).astype(int) % W
+    ok = (rng > 0.05) & (row >= 0) & (row < H)
+    cls = REF_CLASS[np.clip(lab, 0, 6)]
+    return per_pixel(row[ok], col[ok], rng[ok], cls[ok], inten[ok] + 1e-3, (H, W))
+
+
+def run_3dref(args):
+    import zipfile
+
+    out = args.out
+    prepare(out)
+    done = out / "frames" / f"3dref_seq{args.seq}_{args.shard:03d}.json"
+    if done.exists():
+        print(f"{done} exists; skipping")
+        return
+    z = zipfile.ZipFile(args.root / f"raw/seq{args.seq}/raycast/pointcloud.zip")
+    names = sorted(n for n in z.namelist() if n.startswith(args.sensor + "/") and n.endswith(".ply"))
+    stamps = np.array([float(Path(n).stem) for n in names])
+    t_test = np.quantile(stamps, 1 - REF_TEST_SHARE)
+    frames = []
+    for i, (n, t) in enumerate(zip(names, stamps)):
+        if i % args.num_shards != args.shard or (args.limit and len(frames) >= args.limit):
+            continue
+        if t_test - REF_GAP_S <= t < t_test:
+            continue  # gap between train and test
+        split = "test" if t >= t_test else "train"
+        m = ref_frame(z.read(n), args.sensor)
+        stem = f"seq{args.seq}_{Path(n).stem.replace('.', '_')}"
+        frames.append(write_frame(out, stem, m, split, {"seq": args.seq, "stamp": float(t)}))
+    done.write_text(json.dumps(frames))
+    print(f"3dref {args.sensor} seq{args.seq} shard {args.shard}: {len(frames)} frames")
+
+
 # ------------------------------------------------------------------ merge
 def run_merge(args):
     out = args.out
@@ -234,10 +289,18 @@ def main():
     g.add_argument("--tmp", default=os.environ.get("TMPDIR", "/tmp"))
     g.add_argument("--limit", type=int, default=0)
     g.add_argument("--keep", action="store_true", help="keep the downloaded shard")
+    r = sub.add_parser("3dref")
+    r.add_argument("--root", type=Path, default=ROOT / "r2flow/data/ghost/3dref")
+    r.add_argument("--sensor", choices=sorted(REF_SENSORS), required=True)
+    r.add_argument("--seq", type=int, required=True)
+    r.add_argument("--shard", type=int, default=0)
+    r.add_argument("--num-shards", type=int, default=1)
+    r.add_argument("--limit", type=int, default=0)
+    r.add_argument("--out", type=Path, required=True)
     m = sub.add_parser("merge")
     m.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
-    {"ghostfwl": run_ghostfwl, "merge": run_merge}[args.cmd](args)
+    {"ghostfwl": run_ghostfwl, "3dref": run_3dref, "merge": run_merge}[args.cmd](args)
 
 
 if __name__ == "__main__":

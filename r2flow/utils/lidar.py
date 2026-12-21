@@ -5,6 +5,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from . import ghost_grids as _ghost_grids
+
 
 def get_linear_ray_angles(
     H: int,
@@ -99,6 +101,8 @@ SPHERICAL_RAY_ANGLES = {
     "go2w_l2_sim": get_go2w_common_linear_ray_angles,
     "go2w_pseudoreal": get_go2w_common_linear_ray_angles,
     "ghostfwl": get_ghostfwl_ray_angles,
+    "3dref_ouster": _ghost_grids.get_3dref_ouster_ray_angles,
+    "3dref_hesai": _ghost_grids.get_3dref_hesai_ray_angles,
 }
 
 
