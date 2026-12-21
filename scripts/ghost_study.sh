@@ -63,9 +63,17 @@ for A in $ARMS; do
     DATA="--dataset $DS --data_dir $PAIRS --resolution $H $W --projection spherical-${H}x${W} \
  --min_depth $DMIN --max_depth $DMAX --train_reflectance False --cond_channels $CC --source bridge \
  --bridge_sigma 0.1 --patch_size $P1 $P2 --num_workers 8 --num_steps_checkpoint 10000 --num_steps_logging 5000"
+    # Resume: continue from the latest teacher checkpoint (e.g. after a node failure).
+    INIT=r2flow-kitti360-1rf; IMG=$TEACH_IMG; WARM=$(( SMOKE == 1 ? 16 : 8000 ))
+    LAST=$(ls -t $D/teacher/*/spherical-*/*/models/checkpoint_*.pth 2>/dev/null | head -1 || true)
+    if [ -n "$LAST" ]; then
+        DONE=$((10#$(basename "$LAST" .pth | sed 's/checkpoint_//')))
+        INIT=$LAST; IMG=$(( TEACH_IMG - DONE )); WARM=800
+        echo "$A: resuming teacher from $LAST ($DONE images done, $IMG to go)"
+    fi
     teacher=$(sub "$A-teacher" "${AFTER//,/:}" "$GPU" \
-        "$TRAIN $DATA --init_weights r2flow-kitti360-1rf --lr 1e-4 --batch_size 8 \
-         --num_images_training $TEACH_IMG --num_images_lr_warmup $(( SMOKE == 1 ? 16 : 8000 )) --output_dir $D/teacher")
+        "$TRAIN $DATA --init_weights $INIT --lr 1e-4 --batch_size 8 \
+         --num_images_training $IMG --num_images_lr_warmup $WARM --output_dir $D/teacher")
     couple=$(sbatch --parsable --job-name="gh-$A-couple" $SGPU --array=0-3 --dependency=afterok:$teacher \
         --output="$OUT/slurm/$A-couple-%A_%a.out" \
         --wrap="$PRE $LATEST python tools/make_reflow_data.py --ckpt \$(latest $D/teacher) --pairs $PAIRS \
