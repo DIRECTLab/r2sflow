@@ -88,6 +88,15 @@ def class_weights(data: GhostPairs, num_classes: int, n: int = 300) -> torch.Ten
     return w / w[1:].mean()
 
 
+def seg_forward(model, x: torch.Tensor, mult: int = 32) -> torch.Tensor:
+    """RangeNet halves the width 5 times: pad it circularly to a multiple of 32, then crop."""
+    W = x.shape[-1]
+    pad = (-W) % mult
+    if pad:
+        x = torch.cat([x, x[..., :pad]], -1)
+    return model(x)[..., :W]
+
+
 def load_model(path: Path, device):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     a = ck["args"]
@@ -137,7 +146,7 @@ def main() -> None:
         for cond, labels in loader:
             cond, labels = cond.to(device, non_blocking=True), labels.to(device, non_blocking=True)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = model(make_input(cond, preprocess, rays))
+                logits = seg_forward(model, make_input(cond, preprocess, rays))
             logits = logits.float()
             ce = F.cross_entropy(logits, labels, weight=weights, ignore_index=IGNORE)
             loss = ce + args.lovasz * lovasz_softmax(logits.softmax(1), labels, IGNORE)

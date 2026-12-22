@@ -12,6 +12,7 @@
 # then tools/bench_models.py and tools/summarize_ghost.py -> $OUT/summary.md.
 #
 #   ARMS="fwl_strong fwl_dual" bash scripts/ghost_study.sh
+#   ARMS="ref_ouster_strong ref_hesai_strong ref_hesai_dual" bash scripts/ghost_study.sh
 #   SMOKE=1 ARMS=fwl_strong bash scripts/ghost_study.sh      # tiny sizes
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -50,6 +51,11 @@ arm_cfg() {
     case $1 in
         fwl_strong) echo "ghostfwl r2flow/data/ghost/fwl_pairs strong 512 416 4 4 0.3 101" ;;
         fwl_dual)   echo "ghostfwl r2flow/data/ghost/fwl_pairs dual 512 416 4 4 0.3 101" ;;
+        # 3DRef (indoor, ranges 0.5-25 m). The Ouster OS0 almost never reports a second
+        # return behind a ghost (0.2% recoverable), so it gets only the strong arm.
+        ref_ouster_strong) echo "3dref_ouster r2flow/data/ghost/ref_pairs_ouster strong 128 1024 2 4 0.3 30" ;;
+        ref_hesai_strong)  echo "3dref_hesai r2flow/data/ghost/ref_pairs_hesai strong 64 600 1 3 0.3 30" ;;
+        ref_hesai_dual)    echo "3dref_hesai r2flow/data/ghost/ref_pairs_hesai dual 64 600 1 3 0.3 30" ;;
         *) echo "unknown arm $1" >&2; exit 1 ;;
     esac
 }
@@ -100,7 +106,7 @@ for A in $ARMS; do
     echo "$A: teacher=$teacher couple=$couple student=$student seg=${SEGJ#:} eval=$ev"
 done
 
-BENCH=$(sub bench "$STU_DEPS" "$SGPU" "$LATEST python tools/bench_models.py $BENCH_ARGS | grep -E \"^(\\||GPU|$)\" > $OUT/bench.md")
+BENCH=$(sub bench "$STU_DEPS" "$SGPU" "$LATEST python tools/bench_models.py $BENCH_ARGS | grep -E \"^(\\||GPU|$)\" > $OUT/bench_${ARMS// /_}.md")
 SUMMARY=$(sbatch --parsable --job-name=gh-summary --partition=debug --cpus-per-task=2 --mem=8G --time=0:30:00 \
     --dependency=afterany:$(echo "${EVAL_JOBS}:$BENCH" | tr -s ':' | sed 's/^://') --output="$OUT/slurm/summary-%j.out" \
     --wrap="$PRE python tools/summarize_ghost.py --out $OUT")

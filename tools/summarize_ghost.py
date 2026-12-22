@@ -67,9 +67,9 @@ def main() -> None:
     for k, v in PUBLISHED.items():
         if any(k in str(f) or "fwl" in str(f) for f in args.out.glob("*/eval/*.json")):
             lines.append(v + "\n")
-    bf = args.out / "bench.md"
-    if bf.exists():
-        lines += ["## Cost", "", bf.read_text()]
+    benches = sorted(args.out.glob("bench*.md"))  # one per study invocation
+    if benches:
+        lines += ["## Cost", ""] + [b.read_text() for b in benches]
     (args.out / "summary.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 

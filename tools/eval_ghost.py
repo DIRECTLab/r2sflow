@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import r2flow.utils.flow as flow  # noqa: E402
 from ghost_pairs import GHOST, GLASS, REAL  # noqa: E402
 from r2flow.utils.inference import setup_model  # noqa: E402
-from train_ghost_seg import load_model, make_input, unit_rays  # noqa: E402
+from train_ghost_seg import load_model, make_input, seg_forward, unit_rays  # noqa: E402
 
 RANGES = [(0, 5), (5, 15), (15, 1e9)]
 NOISE_SEED = 40_000
@@ -127,7 +127,7 @@ class SegMethod:
     @torch.no_grad()
     def __call__(self, cond_depth, ids):
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            pred = self.model(make_input(cond_depth, self.pre, self.rays)).float().argmax(1)
+            pred = seg_forward(self.model, make_input(cond_depth, self.pre, self.rays)).float().argmax(1)
         return apply_classes(pred, cond_depth)
 
 

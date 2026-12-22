@@ -52,7 +52,11 @@ class _Seg(torch.nn.Module):
         self.resolution = resolution
 
     def forward(self, t, x, cond=None):
-        return self.net(x.expand(-1, 5, -1, -1).contiguous())
+        x = x.expand(-1, 5, -1, -1)
+        W, pad = x.shape[-1], (-x.shape[-1]) % 32  # as train_ghost_seg.seg_forward
+        if pad:
+            x = torch.cat([x, x[..., :pad]], -1)
+        return self.net(x.contiguous())[..., :W]
 
 
 def main() -> None:
