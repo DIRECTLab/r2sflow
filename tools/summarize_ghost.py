@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-COLS = [("removal", "removal"), ("removal_strict", "removal (1 mm)"), ("keep", "keep"),
+COLS = [("removal", "removal"), ("keep", "keep"),
         ("keep_glass", "keep glass"), ("recovery", "recovery"), ("hallucination", "halluc."),
         ("absrel", "AbsRel"), ("chamfer", "Chamfer m"), ("f1", "F1@10cm")]
 RANGE_COLS = ["0-5m", "5-15m", "15-1e+09m"]

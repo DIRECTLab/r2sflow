@@ -9,7 +9,7 @@ Methods (--methods name=spec ...):
 
 Per pixel, with tolerance tol(d) = 5% d + 10 cm (the flow model moves points slightly):
     removal         r1 is a ghost: the output has no return within tol of it
-    removal_strict  the same within 1 mm (Ghost-FWL's own definition, for deletion methods)
+    (no 1 mm variant: inputs are stored as float16, coarser than 1 mm beyond ~2 m)
     keep            r1 is real (object, glass/mirror): the output is within tol of it
     keep_glass      the same over glass/mirror returns only
     recovery        r1 is a ghost with a real return behind it: the output lands on that
@@ -72,8 +72,6 @@ def score(out, m, cnt: Counter):
         band = (r1 >= lo) & (r1 < hi)
         cnt.add("removal" + sfx, (ghost & band & ~near_r1).sum(), (ghost & band).sum())
         cnt.add("keep" + sfx, (real & band & near_r1).sum(), (real & band).sum())
-    strict = (out > 0) & (np.abs(out - r1) <= 1e-3)
-    cnt.add("removal_strict", (ghost & ~strict).sum(), ghost.sum())
     glass = l1 == GLASS
     cnt.add("keep_glass", (glass & near_r1).sum(), glass.sum())
     rec = ghost & (clean > 0)
