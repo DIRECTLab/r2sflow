@@ -123,10 +123,42 @@ class SegMethod:
         self.rays = unit_rays(dataset, *shape, device)
 
     @torch.no_grad()
-    def __call__(self, cond_depth, ids):
+    def predict(self, cond_depth):
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            pred = seg_forward(self.model, make_input(cond_depth, self.pre, self.rays)).float().argmax(1)
-        return apply_classes(pred, cond_depth)
+            return seg_forward(self.model, make_input(cond_depth, self.pre, self.rays)).float().argmax(1)
+
+    def __call__(self, cond_depth, ids):
+        return apply_classes(self.predict(cond_depth), cond_depth)
+
+
+class TwoStageMethod:
+    """Stage 1 flags ghosts (a classifier, or the labels for an upper bound); stage 2 fills
+    each flagged pixel from the flow model's output, if that output left the ghost depth
+    (else the pixel stays deleted). near=True only accepts fills in front of the ghost: the
+    reflector (mirror, glass) lies between the sensor and the virtual point it creates.
+    Unflagged pixels keep the classifier's output (r1, or r2 where it picked r2)."""
+
+    def __init__(self, mask, flow_method, near, dataset, shape, device):
+        self.seg = None if mask == "oracle" else SegMethod(mask, dataset, shape, device)
+        self.flow, self.near = flow_method, near
+        self.needs_meta = self.seg is None
+
+    @torch.no_grad()
+    def __call__(self, cond_depth, ids, metas=None):
+        r1 = cond_depth[:, 0]
+        if self.seg is None:
+            lab = torch.from_numpy(np.stack([m["lab1"] for m in metas])).to(r1.device)
+            base = torch.where(lab == GHOST, torch.zeros_like(r1), r1)
+            flagged = (lab == GHOST) & (r1 > 0)
+        else:
+            pred = self.seg.predict(cond_depth)
+            base = apply_classes(pred, cond_depth)
+            flagged = (pred == (2 if cond_depth.shape[1] == 1 else 3)) & (r1 > 0)  # ghost / drop
+        fill = self.flow(cond_depth, ids).float()
+        ok = (fill > 0) & ((fill - r1).abs() > tol(r1))
+        if self.near:
+            ok &= fill < r1
+        return torch.where(flagged & ok, fill, base)
 
 
 def apply_classes(pred, cond_depth):
@@ -150,6 +182,7 @@ def main() -> None:
     p.add_argument("--every", type=int, default=10, help="3D metrics on every n-th frame")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--figures", type=int, default=6)
+    p.add_argument("--fig-tag", default="", help="suffix for the figure dir (keeps earlier figures)")
     args = p.parse_args()
 
     device = torch.device("cuda")
@@ -171,6 +204,11 @@ def main() -> None:
             method = rest
         elif rest.startswith("seg:"):
             method = SegMethod(rest[4:], args.dataset, shape, device)
+        elif rest.startswith("twostage:"):  # twostage:<seg .pth | oracle>:<flow ckpt>:<steps>[:near]
+            parts = rest.split(":")[1:]
+            near = parts[-1] == "near"
+            mask, ckpt, steps = parts[:3]
+            method = TwoStageMethod(mask, FlowMethod(ckpt, int(steps), device), near, args.dataset, shape, device)
         elif rest.startswith("flow:"):
             ckpt, steps = rest[5:].rsplit(":", 1)
             method = FlowMethod(ckpt, int(steps), device)
@@ -188,7 +226,9 @@ def main() -> None:
             else:
                 cond = torch.from_numpy(np.stack([np.load(pairs / f["file_name"])["depth_pr"] for f in batch])
                                         .astype(np.float32)).to(device)
-                outs = list(method(cond, [f["sim_sample_id"] for f in batch]).float().cpu().numpy())
+                ids = [f["sim_sample_id"] for f in batch]
+                o = method(cond, ids, metas) if getattr(method, "needs_meta", False) else method(cond, ids)
+                outs = list(o.float().cpu().numpy())
             for k, (f, m, o) in enumerate(zip(batch, metas, outs)):
                 i = s + k
                 o = np.where(np.isfinite(o), o, 0).astype(np.float32)
@@ -215,8 +255,14 @@ def main() -> None:
         del method
         torch.cuda.empty_cache()
 
-    (args.out / f"{args.arm}.json").write_text(json.dumps(report, indent=1))
-    save_figures(figs, args.out / f"figures_{args.arm}", [s.partition("=")[0] for s in args.methods])
+    out_json = args.out / f"{args.arm}.json"
+    if out_json.exists():  # add to the methods of an earlier run rather than replace them
+        old = json.loads(out_json.read_text())
+        if old.get("frames") == report["frames"]:
+            report["methods"] = {**old["methods"], **report["methods"]}
+    out_json.write_text(json.dumps(report, indent=1))
+    fig_dir = args.out / (f"figures_{args.arm}" + (f"_{args.fig_tag}" if args.fig_tag else ""))
+    save_figures(figs, fig_dir, [s.partition("=")[0] for s in args.methods])
 
 
 def save_figures(figs, out: Path, names):
