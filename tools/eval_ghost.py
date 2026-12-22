@@ -209,7 +209,7 @@ def main() -> None:
             res[key] = float(np.mean(vals)) if vals else None
         report["methods"][name] = {"spec": rest, **res}
         fmt = {k: ("  -  " if v is None else f"{v:.3f}") for k, v in res.items()}
-        print(f"{name}: removal {fmt['removal']} (strict {fmt['removal_strict']}) keep {fmt['keep']} "
+        print(f"{name}: removal {fmt['removal']} keep {fmt['keep']} "
               f"recovery {fmt['recovery']} halluc {fmt['hallucination']} chamfer {fmt['chamfer']} "
               f"f1 {fmt['f1']}", flush=True)
         del method
